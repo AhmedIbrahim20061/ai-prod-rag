@@ -1,0 +1,4 @@
+# Optional evaluation dependencies for running live DeepEval LLM-as-a-Judge benchmarks.
+# Kept separate from requirements.txt so production Docker images and offline CI stay lean.
+-r requirements.txt
+deepeval>=4.0.0

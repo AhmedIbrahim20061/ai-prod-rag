@@ -241,7 +241,10 @@ EVAL_JUDGE_MODEL=gemini-3.6-flash
 ```
 
 ### 6. Run & Compare DeepEval Benchmarks
+Install optional evaluation dependencies first (kept out of `requirements.txt` so production Docker builds and offline CI stay lean):
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-eval.txt
+
 # Re-run full v3.1 TinyBERT ablation once Gemini daily quota resets:
 .\.venv\Scripts\python.exe -m src.evals --label v3_1_tinybert_rerank --output benchmarks/v3_1_tinybert_rerank_eval.json --reranker-model ms-marco-TinyBERT-L-2-v2 --judge-model gemini-3.5-flash-lite
 
@@ -302,6 +305,7 @@ ai-prod-rag/
 ├── docker-compose.yml
 ├── Dockerfile
 ├── pytest.ini
+├── requirements-eval.txt         # Optional live DeepEval dependency (deepeval>=4.0.0)
 ├── requirements.txt
 └── README.md
 ```

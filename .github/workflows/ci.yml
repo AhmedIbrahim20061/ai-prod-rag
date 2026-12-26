@@ -32,6 +32,7 @@ jobs:
         env:
           ENABLE_TRACING: "false"
           GEMINI_API_KEY: "ci-offline-placeholder"
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: pytest -v
 
       - name: Run OWASP 2026 strict security gate

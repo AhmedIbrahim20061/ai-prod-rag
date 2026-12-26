@@ -165,7 +165,17 @@ def test_github_actions_ci_workflow_and_security_gate() -> None:
     test_runs = "\n".join(str(step.get("run", "")) for step in test_steps)
     assert "pytest -v" in test_runs
     assert "python -m src.guardrails --strict" in test_runs
+    pytest_step = next(step for step in test_steps if "pytest -v" in str(step.get("run", "")))
+    assert str(pytest_step["env"]["PYTEST_DISABLE_PLUGIN_AUTOLOAD"]) == "1"
 
     docker_runs = "\n".join(str(step.get("run", "")) for step in jobs["docker-build-check"]["steps"])
     assert "docker compose config" in docker_runs
     assert "docker build --target runtime" in docker_runs
+
+
+def test_deepeval_isolated_in_requirements_eval() -> None:
+    prod_reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+    assert "deepeval" not in prod_reqs
+
+    eval_reqs = (REPO_ROOT / "requirements-eval.txt").read_text(encoding="utf-8")
+    assert "deepeval>=4.0.0" in eval_reqs

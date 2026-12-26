@@ -299,13 +299,19 @@ def run_evaluation(
         else base_settings
     )
 
-    from deepeval.metrics import (
-        AnswerRelevancyMetric,
-        ContextualRecallMetric,
-        FaithfulnessMetric,
-    )
-    from deepeval.models import GeminiModel
-    from deepeval.test_case import LLMTestCase
+    try:
+        from deepeval.metrics import (
+            AnswerRelevancyMetric,
+            ContextualRecallMetric,
+            FaithfulnessMetric,
+        )
+        from deepeval.models import GeminiModel
+        from deepeval.test_case import LLMTestCase
+    except ImportError as exc:
+        raise RuntimeError(
+            "DeepEval is not installed. Run `pip install -r requirements-eval.txt` "
+            "to execute live LLM-as-a-Judge evaluations."
+        ) from exc
 
     resolved_judge_model = judge_model_name or settings.eval_judge_model
     cases = load_golden_dataset(dataset_path)
