@@ -1,5 +1,5 @@
 # Production AI Engineering Lab — RAG API
-
+[![CI & OWASP 2026 Security Gate](https://github.com/AhmedIbrahim20061/ai-prod-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/AhmedIbrahim20061/ai-prod-rag/actions/workflows/ci.yml)
 A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python from baseline prototype to containerized, CI-gated service. **Stage 1 (Baseline RAG + Observability + DeepEval + Retrieval Upgrade `v2.1`)**, **Stage 2 (Local ONNX Embeddings + Reranker Ablation + Vendor-Neutral OpenAI-Compatible LLM Adapter `v3.1`)**, **Stage 3 (OWASP LLM Top 10 `:2026` Guardrails, Red-Team Suite, Rate Limiting, FinOps Cost Accounting & TTL Caching `v4.1`)**, and **Stage 4 (Multi-Stage Non-Root Docker, Compose + Arize Phoenix Stack & GitHub Actions CI + Strict Security Gate `v5.0`)** are complete and verified.
 
 ## Roadmap
