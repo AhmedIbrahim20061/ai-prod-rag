@@ -1,14 +1,18 @@
-"""Core RAG pipeline orchestrating dense/hybrid retrieval, reranking, and generation."""
+"""Core RAG pipeline orchestrating guardrails, hybrid retrieval, reranking, and generation."""
 
 import json
 import time
 
 from src.config import Settings, get_settings
 from src.embedder import build_embedder
+from src.guardrails import ALL_QUARANTINED_REFUSAL, GuardrailViolation, build_guardrails
 from src.interfaces import (
+    ContextGuardrail,
     Embedder,
+    InputGuardrail,
     LexicalStore,
     LLMClient,
+    OutputGuardrail,
     RAGResult,
     Reranker,
     RetrievedChunk,
@@ -21,7 +25,7 @@ from src.store import BM25Index, ChromaVectorStore, reciprocal_rank_fusion
 
 
 class RAGPipeline:
-    """Coordinates retrieval (dense or hybrid+RRF), optional reranking, and LLM generation."""
+    """Coordinates guardrails, retrieval (dense or hybrid+RRF), reranking, and generation."""
 
     def __init__(
         self,
@@ -34,6 +38,9 @@ class RAGPipeline:
         retrieval_mode: str = "hybrid",
         hybrid_candidate_k: int = 15,
         rrf_k: int = 60,
+        input_guardrail: InputGuardrail | None = None,
+        context_guardrail: ContextGuardrail | None = None,
+        output_guardrail: OutputGuardrail | None = None,
     ) -> None:
         self._embedder = embedder
         self._vector_store = vector_store
@@ -44,27 +51,59 @@ class RAGPipeline:
         self._retrieval_mode = retrieval_mode
         self._hybrid_candidate_k = hybrid_candidate_k
         self._rrf_k = rrf_k
+        self._input_guardrail = input_guardrail
+        self._context_guardrail = context_guardrail
+        self._output_guardrail = output_guardrail
 
     def query(self, question: str, top_k: int | None = None) -> RAGResult:
-        """Retrieve relevant chunks and generate an answer while measuring latency."""
+        """Run input guardrail, retrieve, run context guardrail, generate, and sanitize output."""
         t0 = time.perf_counter()
-        k = top_k if top_k is not None else self._default_top_k
+        requested_k = top_k if top_k is not None else self._default_top_k
         tracer = get_tracer(__name__)
 
         use_hybrid = self._retrieval_mode == "hybrid" and self._lexical_store is not None
-        candidate_k = max(self._hybrid_candidate_k, k) if (use_hybrid or self._reranker) else k
+        all_redactions: list[str] = []
+        quarantined_ids: list[str] = []
 
         with tracer.start_as_current_span("rag.query") as query_span:
             query_span.set_attribute("openinference.span.kind", "CHAIN")
-            query_span.set_attribute("input.value", question)
-            query_span.set_attribute("rag.question", question)
-            query_span.set_attribute("rag.top_k", k)
             query_span.set_attribute("rag.retrieval_mode", "hybrid" if use_hybrid else "dense")
             query_span.set_attribute("rag.reranker_enabled", self._reranker is not None)
 
+            # 1. Input guardrail runs BEFORE setting input.value, embedding, or retrieval.
+            safe_question = question
+            k = requested_k
+            if self._input_guardrail is not None:
+                with tracer.start_as_current_span("rag.guardrail_input") as inp_span:
+                    try:
+                        inp_res = self._input_guardrail.check(question, requested_k)
+                    except GuardrailViolation as exc:
+                        inp_span.set_attribute("guardrail.action", "block")
+                        inp_span.set_attribute("guardrail.category", exc.category)
+                        inp_span.set_attribute("guardrail.findings", exc.findings)
+                        query_span.set_attribute("guardrail.blocked", True)
+                        query_span.set_attribute("guardrail.block_stage", "input")
+                        raise
+                    safe_question = inp_res.text
+                    k = inp_res.top_k
+                    all_redactions.extend(inp_res.redactions)
+                    inp_span.set_attribute("guardrail.action", inp_res.action)
+                    inp_span.set_attribute("guardrail.findings", inp_res.findings)
+                    inp_span.set_attribute("guardrail.redactions", inp_res.redactions)
+                    inp_span.set_attribute("guardrail.clamped_top_k", k)
+                    inp_span.set_attribute("guardrail.latency_ms", inp_res.latency_ms)
+
+            # Only log post-guardrail redacted question into OTel trace attributes.
+            query_span.set_attribute("input.value", safe_question)
+            query_span.set_attribute("rag.question", safe_question)
+            query_span.set_attribute("rag.top_k", k)
+
+            candidate_k = max(self._hybrid_candidate_k, k) if (use_hybrid or self._reranker) else k
+
+            # 2. Retrieval (dense or hybrid + RRF) and optional reranking.
             with tracer.start_as_current_span("rag.retrieve") as retrieve_span:
                 retrieve_span.set_attribute("openinference.span.kind", "RETRIEVER")
-                retrieve_span.set_attribute("input.value", question)
+                retrieve_span.set_attribute("input.value", safe_question)
                 retrieve_span.set_attribute("rag.top_k", k)
                 retrieve_span.set_attribute("rag.candidate_k", candidate_k)
                 retrieve_span.set_attribute(
@@ -74,7 +113,7 @@ class RAGPipeline:
                 retrieve_span.set_attribute("rag.reranker_enabled", self._reranker is not None)
 
                 t_ret = time.perf_counter()
-                query_embedding = self._embedder.embed_query(question)
+                query_embedding = self._embedder.embed_query(safe_question)
                 if isinstance(self._vector_store, ChromaVectorStore):
                     dense_chunks = self._vector_store.query(
                         query_embedding,
@@ -88,7 +127,7 @@ class RAGPipeline:
                 if use_hybrid and self._lexical_store is not None:
                     with tracer.start_as_current_span("rag.bm25_search") as bm25_span:
                         t_bm25 = time.perf_counter()
-                        bm25_chunks = self._lexical_store.search(question, top_k=candidate_k)
+                        bm25_chunks = self._lexical_store.search(safe_question, top_k=candidate_k)
                         bm25_latency_ms = round((time.perf_counter() - t_bm25) * 1000.0, 2)
                         bm25_span.set_attribute("rag.bm25_candidate_count", len(bm25_chunks))
                         bm25_span.set_attribute(
@@ -123,7 +162,7 @@ class RAGPipeline:
                 if self._reranker is not None and candidates:
                     with tracer.start_as_current_span("rag.rerank") as rerank_span:
                         t_rerank = time.perf_counter()
-                        chunks = self._reranker.rerank(question, candidates, top_k=k)
+                        chunks = self._reranker.rerank(safe_question, candidates, top_k=k)
                         rerank_latency_ms = round((time.perf_counter() - t_rerank) * 1000.0, 2)
                         rerank_span.set_attribute("rag.reranker_model", self._reranker.model_name)
                         rerank_span.set_attribute("rag.rerank_input_count", len(candidates))
@@ -174,28 +213,78 @@ class RAGPipeline:
             if not chunks:
                 raise ValueError("No documents indexed. Call POST /ingest first.")
 
+            # 3. Context guardrail quarantines poisoned chunks before prompt assembly.
+            if self._context_guardrail is not None:
+                with tracer.start_as_current_span("rag.guardrail_context") as ctx_span:
+                    ctx_res = self._context_guardrail.check(chunks)
+                    chunks = ctx_res.chunks
+                    quarantined_ids = ctx_res.quarantined_chunk_ids
+                    ctx_span.set_attribute("guardrail.action", ctx_res.action)
+                    ctx_span.set_attribute("guardrail.findings", ctx_res.findings)
+                    ctx_span.set_attribute("guardrail.quarantined_count", len(quarantined_ids))
+                    ctx_span.set_attribute("guardrail.quarantined_chunk_ids", quarantined_ids)
+                    ctx_span.set_attribute("guardrail.latency_ms", ctx_res.latency_ms)
+
+                # Short-circuit without invoking the LLM if all retrieved chunks were quarantined.
+                if not chunks:
+                    answer = ALL_QUARANTINED_REFUSAL
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    query_span.set_attribute("output.value", answer)
+                    query_span.set_attribute("rag.answer_length", len(answer))
+                    query_span.set_attribute("rag.generation_latency_ms", 0.0)
+                    query_span.set_attribute("rag.latency_ms", latency_ms)
+                    return RAGResult(
+                        question=safe_question,
+                        answer=answer,
+                        chunks=[],
+                        latency_ms=latency_ms,
+                        retrieval_latency_ms=retrieval_latency_ms,
+                        generation_latency_ms=0.0,
+                        guardrail_redactions=all_redactions,
+                        quarantined_chunk_ids=quarantined_ids,
+                    )
+
+            # 4. LLM generation with structurally isolated <retrieved_context> blocks.
             t_gen = time.perf_counter()
-            answer = self._llm_client.generate(question=question, context_chunks=chunks)
+            raw_answer = self._llm_client.generate(question=safe_question, context_chunks=chunks)
             generation_latency_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
+
+            # 5. Output guardrail sanitizes PII/secrets, strips external images, blocks prompt leaks.
+            answer = raw_answer
+            if self._output_guardrail is not None:
+                with tracer.start_as_current_span("rag.guardrail_output") as out_span:
+                    out_res = self._output_guardrail.check(raw_answer)
+                    answer = out_res.text
+                    for item in out_res.redactions:
+                        if item not in all_redactions:
+                            all_redactions.append(item)
+                    out_span.set_attribute("guardrail.action", out_res.action)
+                    out_span.set_attribute("guardrail.findings", out_res.findings)
+                    out_span.set_attribute("guardrail.redactions", out_res.redactions)
+                    out_span.set_attribute("guardrail.latency_ms", out_res.latency_ms)
+
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+            # Only log post-guardrail sanitized answer into OTel trace attributes.
             query_span.set_attribute("output.value", answer)
             query_span.set_attribute("rag.answer_length", len(answer))
             query_span.set_attribute("rag.generation_latency_ms", generation_latency_ms)
             query_span.set_attribute("rag.latency_ms", latency_ms)
 
             return RAGResult(
-                question=question,
+                question=safe_question,
                 answer=answer,
                 chunks=chunks,
                 latency_ms=latency_ms,
                 retrieval_latency_ms=retrieval_latency_ms,
                 generation_latency_ms=generation_latency_ms,
+                guardrail_redactions=all_redactions,
+                quarantined_chunk_ids=quarantined_ids,
             )
 
 
 def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
-    """Construct the configured RAG pipeline (swappable embedder, retriever, reranker, LLM)."""
+    """Construct the configured RAG pipeline (swappable guardrails, embedder, retriever, LLM)."""
     cfg = settings or get_settings()
     embedder = build_embedder(cfg)
     vector_store = ChromaVectorStore(
@@ -214,6 +303,7 @@ def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
         if cfg.enable_reranker
         else None
     )
+    input_guard, context_guard, output_guard = build_guardrails(cfg)
     return RAGPipeline(
         embedder=embedder,
         vector_store=vector_store,
@@ -224,4 +314,7 @@ def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
         retrieval_mode=cfg.retrieval_mode,
         hybrid_candidate_k=cfg.hybrid_candidate_k,
         rrf_k=cfg.rrf_k,
+        input_guardrail=input_guard,
+        context_guardrail=context_guard,
+        output_guardrail=output_guard,
     )

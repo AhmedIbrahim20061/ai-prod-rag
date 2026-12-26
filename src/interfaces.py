@@ -1,8 +1,10 @@
 """Swappable module protocols and shared typed data models for the RAG pipeline."""
 
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
+
+GuardrailAction = Literal["allow", "redact", "block", "quarantine", "replace"]
 
 
 class DocumentChunk(BaseModel):
@@ -32,6 +34,39 @@ class RAGResult(BaseModel):
     latency_ms: float
     retrieval_latency_ms: float | None = None
     generation_latency_ms: float | None = None
+    guardrail_redactions: list[str] = Field(default_factory=list)
+    quarantined_chunk_ids: list[str] = Field(default_factory=list)
+
+
+class InputGuardrailResult(BaseModel):
+    """Outcome of running input validation, injection checks, and PII redaction."""
+
+    text: str
+    top_k: int
+    action: GuardrailAction
+    redactions: list[str] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)
+    latency_ms: float = 0.0
+
+
+class ContextGuardrailResult(BaseModel):
+    """Outcome of scanning retrieved context chunks for indirect prompt injection."""
+
+    chunks: list[RetrievedChunk]
+    quarantined_chunk_ids: list[str] = Field(default_factory=list)
+    action: GuardrailAction
+    findings: list[str] = Field(default_factory=list)
+    latency_ms: float = 0.0
+
+
+class OutputGuardrailResult(BaseModel):
+    """Outcome of sanitizing the generated answer prior to returning it."""
+
+    text: str
+    action: GuardrailAction
+    redactions: list[str] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)
+    latency_ms: float = 0.0
 
 
 class IngestResult(BaseModel):
@@ -121,4 +156,31 @@ class LLMClient(Protocol):
 
     def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
         """Answer a question using only the provided context chunks."""
+        ...
+
+
+@runtime_checkable
+class InputGuardrail(Protocol):
+    """Validates and sanitizes user queries before embedding, retrieval, and tracing."""
+
+    def check(self, text: str, top_k: int) -> InputGuardrailResult:
+        """Validate/clamp request inputs, block attacks, and redact PII/secrets."""
+        ...
+
+
+@runtime_checkable
+class ContextGuardrail(Protocol):
+    """Scans and quarantines poisoned retrieved chunks prior to prompt assembly."""
+
+    def check(self, chunks: list[RetrievedChunk]) -> ContextGuardrailResult:
+        """Filter indirect prompt injection payloads from retrieved context chunks."""
+        ...
+
+
+@runtime_checkable
+class OutputGuardrail(Protocol):
+    """Sanitizes LLM responses before returning them to the caller."""
+
+    def check(self, text: str) -> OutputGuardrailResult:
+        """Redact PII/secrets, block prompt leakage, and neutralize exfiltration links."""
         ...

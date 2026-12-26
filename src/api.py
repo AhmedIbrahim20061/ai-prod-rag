@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
 from src.embedder import build_embedder
+from src.guardrails import GuardrailViolation, build_guardrails
 from src.ingest import build_chunker, ingest_documents
 from src.interfaces import Embedder, LLMClient
 from src.llm import build_llm_client
@@ -30,6 +31,7 @@ class HealthResponse(BaseModel):
     chunker_strategy: str
     retrieval_mode: str
     enable_reranker: bool
+    guardrails_enabled: bool
     indexed_chunks: int
 
 
@@ -50,10 +52,10 @@ class IngestResponse(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    """Request body for RAG querying."""
+    """Request body for RAG querying (bounds enforced by InputGuardrail)."""
 
     question: str = Field(..., min_length=1)
-    top_k: int | None = Field(default=None, ge=1, le=20)
+    top_k: int | None = Field(default=None, ge=1)
 
 
 class ChunkResponse(BaseModel):
@@ -75,6 +77,8 @@ class QueryResponse(BaseModel):
     latency_ms: float
     retrieval_latency_ms: float | None = None
     generation_latency_ms: float | None = None
+    guardrail_redactions: list[str] = Field(default_factory=list)
+    quarantined_chunk_ids: list[str] = Field(default_factory=list)
 
 
 @lru_cache(maxsize=1)
@@ -122,6 +126,7 @@ def get_llm_client() -> LLMClient:
 def get_pipeline() -> RAGPipeline:
     """Return the process-cached RAG pipeline."""
     cfg = get_settings()
+    input_guard, context_guard, output_guard = build_guardrails(cfg)
     return RAGPipeline(
         embedder=get_embedder(),
         vector_store=get_vector_store(),
@@ -132,6 +137,9 @@ def get_pipeline() -> RAGPipeline:
         retrieval_mode=cfg.retrieval_mode,
         hybrid_candidate_k=cfg.hybrid_candidate_k,
         rrf_k=cfg.rrf_k,
+        input_guardrail=input_guard,
+        context_guardrail=context_guard,
+        output_guardrail=output_guard,
     )
 
 
@@ -173,6 +181,7 @@ def health(
         chunker_strategy=settings.chunker_strategy,
         retrieval_mode=settings.retrieval_mode,
         enable_reranker=settings.enable_reranker,
+        guardrails_enabled=settings.enable_guardrails,
         indexed_chunks=vector_store.count(),
     )
 
@@ -210,6 +219,8 @@ def query(
     """Retrieve top-k chunks and generate a grounded answer."""
     try:
         result = pipeline.query(question=request.question, top_k=request.top_k)
+    except GuardrailViolation as exc:
+        raise HTTPException(status_code=400, detail=exc.safe_message) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -220,4 +231,6 @@ def query(
         latency_ms=result.latency_ms,
         retrieval_latency_ms=result.retrieval_latency_ms,
         generation_latency_ms=result.generation_latency_ms,
+        guardrail_redactions=result.guardrail_redactions,
+        quarantined_chunk_ids=result.quarantined_chunk_ids,
     )

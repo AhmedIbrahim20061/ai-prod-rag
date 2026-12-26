@@ -74,6 +74,13 @@ class Settings(BaseSettings):
         default=Path("data/flashrank_cache"),
         alias="FLASHRANK_CACHE_DIR",
     )
+    enable_guardrails: bool = Field(default=True, alias="ENABLE_GUARDRAILS")
+    max_query_chars: int = Field(default=2000, ge=1, alias="MAX_QUERY_CHARS")
+    max_top_k: int = Field(default=10, ge=1, alias="MAX_TOP_K")
+    redact_pii_in_input: bool = Field(default=True, alias="REDACT_PII_IN_INPUT")
+    redact_pii_in_output: bool = Field(default=True, alias="REDACT_PII_IN_OUTPUT")
+    block_indirect_injection: bool = Field(default=True, alias="BLOCK_INDIRECT_INJECTION")
+    strip_markdown_images: bool = Field(default=True, alias="STRIP_MARKDOWN_IMAGES")
     enable_tracing: bool = Field(default=True, alias="ENABLE_TRACING")
     phoenix_project_name: str = Field(default="ai-prod-rag", alias="PHOENIX_PROJECT_NAME")
     phoenix_collector_endpoint: str = Field(
