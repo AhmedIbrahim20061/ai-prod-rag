@@ -14,7 +14,7 @@ from src.interfaces import (
     RetrievedChunk,
     VectorStore,
 )
-from src.llm import GeminiLLMClient
+from src.llm import build_llm_client
 from src.observability import get_tracer
 from src.reranker import FlashRankReranker
 from src.store import BM25Index, ChromaVectorStore, reciprocal_rank_fusion
@@ -174,11 +174,14 @@ class RAGPipeline:
             if not chunks:
                 raise ValueError("No documents indexed. Call POST /ingest first.")
 
+            t_gen = time.perf_counter()
             answer = self._llm_client.generate(question=question, context_chunks=chunks)
+            generation_latency_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
             query_span.set_attribute("output.value", answer)
             query_span.set_attribute("rag.answer_length", len(answer))
+            query_span.set_attribute("rag.generation_latency_ms", generation_latency_ms)
             query_span.set_attribute("rag.latency_ms", latency_ms)
 
             return RAGResult(
@@ -187,21 +190,19 @@ class RAGPipeline:
                 chunks=chunks,
                 latency_ms=latency_ms,
                 retrieval_latency_ms=retrieval_latency_ms,
+                generation_latency_ms=generation_latency_ms,
             )
 
 
 def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
-    """Construct the configured RAG pipeline (supports v1 dense, v2 hybrid+rerank, v3 local embed)."""
+    """Construct the configured RAG pipeline (swappable embedder, retriever, reranker, LLM)."""
     cfg = settings or get_settings()
     embedder = build_embedder(cfg)
     vector_store = ChromaVectorStore(
         persist_directory=cfg.chroma_dir,
         collection_name=cfg.chroma_collection,
     )
-    llm_client = GeminiLLMClient(
-        api_key=cfg.gemini_api_key,
-        model=cfg.gemini_model,
-    )
+    llm_client = build_llm_client(cfg)
     lexical_store = (
         BM25Index(persist_directory=cfg.bm25_dir) if cfg.retrieval_mode == "hybrid" else None
     )

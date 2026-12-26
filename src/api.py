@@ -11,8 +11,8 @@ from pydantic import BaseModel, Field
 from src.config import Settings, get_settings
 from src.embedder import build_embedder
 from src.ingest import build_chunker, ingest_documents
-from src.interfaces import Embedder
-from src.llm import GeminiLLMClient
+from src.interfaces import Embedder, LLMClient
+from src.llm import build_llm_client
 from src.observability import init_tracing
 from src.rag import RAGPipeline
 from src.reranker import FlashRankReranker
@@ -23,6 +23,7 @@ class HealthResponse(BaseModel):
     """Service status and active model/retrieval configuration metadata."""
 
     status: str
+    llm_provider: str
     model: str
     embedder_provider: str
     embedding_model: str
@@ -73,6 +74,7 @@ class QueryResponse(BaseModel):
     chunks: list[ChunkResponse]
     latency_ms: float
     retrieval_latency_ms: float | None = None
+    generation_latency_ms: float | None = None
 
 
 @lru_cache(maxsize=1)
@@ -111,13 +113,9 @@ def get_embedder() -> Embedder:
 
 
 @lru_cache(maxsize=1)
-def get_llm_client() -> GeminiLLMClient:
-    """Return the process-cached Gemini LLM client."""
-    cfg = get_settings()
-    return GeminiLLMClient(
-        api_key=cfg.gemini_api_key,
-        model=cfg.gemini_model,
-    )
+def get_llm_client() -> LLMClient:
+    """Return the process-cached LLM client (`gemini` or `openai_compatible`)."""
+    return build_llm_client(get_settings())
 
 
 @lru_cache(maxsize=1)
@@ -139,11 +137,16 @@ def get_pipeline() -> RAGPipeline:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize tracing before handling requests and flush spans on shutdown."""
+    """Initialize tracing before handling requests and flush/close resources on shutdown."""
     tracer_provider = init_tracing(get_settings())
     try:
         yield
     finally:
+        if get_llm_client.cache_info().currsize > 0:
+            client = get_llm_client()
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
         if tracer_provider is not None:
             tracer_provider.force_flush()
 
@@ -163,7 +166,8 @@ def health(
     """Return service health, configured models/retrieval strategy, and chunk count."""
     return HealthResponse(
         status="ok",
-        model=settings.gemini_model,
+        llm_provider=settings.llm_provider,
+        model=settings.active_llm_model,
         embedder_provider=settings.embedder_provider,
         embedding_model=settings.active_embedding_model,
         chunker_strategy=settings.chunker_strategy,
@@ -215,4 +219,5 @@ def query(
         chunks=[ChunkResponse(**c.model_dump()) for c in result.chunks],
         latency_ms=result.latency_ms,
         retrieval_latency_ms=result.retrieval_latency_ms,
+        generation_latency_ms=result.generation_latency_ms,
     )

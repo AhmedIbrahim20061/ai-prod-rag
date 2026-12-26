@@ -51,6 +51,7 @@ class CaseEvalResult(BaseModel):
     retrieved_distances: list[float]
     latency_ms: float
     retrieval_latency_ms: float | None = None
+    generation_latency_ms: float | None = None
     source_hit: bool | None
     faithfulness: float | None = None
     faithfulness_reason: str | None = None
@@ -66,6 +67,7 @@ class MetricSummary(BaseModel):
     count: int
     avg_latency_ms: float | None
     avg_retrieval_latency_ms: float | None = None
+    avg_generation_latency_ms: float | None = None
     source_hit_rate: float | None
     avg_faithfulness: float | None
     avg_answer_relevancy: float | None
@@ -78,6 +80,7 @@ class EvalReport(BaseModel):
 
     label: str
     timestamp_utc: str
+    llm_provider: str = "gemini"
     generator_model: str
     embedder_provider: str = "gemini"
     embedding_model: str
@@ -130,11 +133,13 @@ def summarize_results(cases: list[CaseEvalResult]) -> MetricSummary:
     recall_values = [c.contextual_recall for c in cases if c.contextual_recall is not None]
     latency_values = [c.latency_ms for c in cases]
     ret_latency_values = [c.retrieval_latency_ms for c in cases if c.retrieval_latency_ms is not None]
+    gen_latency_values = [c.generation_latency_ms for c in cases if c.generation_latency_ms is not None]
 
     return MetricSummary(
         count=len(cases),
         avg_latency_ms=_mean_or_none(latency_values, digits=2),
         avg_retrieval_latency_ms=_mean_or_none(ret_latency_values, digits=2),
+        avg_generation_latency_ms=_mean_or_none(gen_latency_values, digits=2),
         source_hit_rate=_mean_or_none(hit_values, digits=4),
         avg_faithfulness=_mean_or_none(faith_values, digits=4),
         avg_answer_relevancy=_mean_or_none(rel_values, digits=4),
@@ -183,6 +188,15 @@ def _extract_retry_delay(exc: Exception) -> float | None:
     return None
 
 
+def _is_daily_quota_error(exc: Exception, hinted_delay_s: float | None, max_delay_s: float) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(token in text for token in ("perday", "per_day", "daily")):
+        return True
+    if hinted_delay_s is not None and hinted_delay_s > max_delay_s:
+        return True
+    return False
+
+
 def run_with_backoff(
     fn: Callable[[], T],
     *,
@@ -190,14 +204,22 @@ def run_with_backoff(
     base_delay_s: float = 15.0,
     max_delay_s: float = 90.0,
 ) -> T:
-    """Execute a callable with exponential backoff on transient HTTP 429/503 errors."""
+    """Execute a callable with exponential backoff on transient HTTP 429/503/504 errors.
+
+    Fails fast on daily quota exhaustion (`PerDay` or `retryDelay > max_delay_s`).
+    """
     for attempt in range(max_retries + 1):
         try:
             return fn()
         except Exception as exc:
+            hinted = _extract_retry_delay(exc)
+            if _is_daily_quota_error(exc, hinted, max_delay_s):
+                raise RuntimeError(
+                    f"Daily API quota exhausted (retryDelay={hinted}s). "
+                    "Aborting immediately instead of sleeping. Wait for quota reset or switch provider."
+                ) from exc
             if not _is_retryable_error(exc) or attempt >= max_retries:
                 raise
-            hinted = _extract_retry_delay(exc)
             delay = hinted + 2.0 if hinted is not None else min(base_delay_s * (2**attempt), max_delay_s)
             print(
                 f"    [transient-error] retry {attempt + 1}/{max_retries} in {delay:.1f}s ({type(exc).__name__})...",
@@ -252,6 +274,7 @@ def print_summary_table(report: EvalReport) -> None:
     print(
         f"OVERALL (n={agg.count})      latency={_fmt(agg.avg_latency_ms, is_ms=True)}ms  "
         f"ret={_fmt(agg.avg_retrieval_latency_ms, is_ms=True)}ms  "
+        f"gen={_fmt(agg.avg_generation_latency_ms, is_ms=True)}ms  "
         f"src_hit={_fmt(agg.source_hit_rate)}  faith={_fmt(agg.avg_faithfulness)}  "
         f"rel={_fmt(agg.avg_answer_relevancy)}  ctx_rec={_fmt(agg.avg_contextual_recall)}"
     )
@@ -263,12 +286,18 @@ def run_evaluation(
     output_path: Path = DEFAULT_OUTPUT_PATH,
     dataset_path: Path = DEFAULT_DATASET_PATH,
     judge_model_name: str | None = None,
+    reranker_model_override: str | None = None,
     inter_metric_sleep_s: float = 1.5,
 ) -> EvalReport:
     """Run offline evaluation of the real RAGPipeline against the golden dataset."""
     os.environ["ENABLE_TRACING"] = "false"
     get_settings.cache_clear()
-    settings = get_settings()
+    base_settings = get_settings()
+    settings = (
+        base_settings.model_copy(update={"reranker_model": reranker_model_override})
+        if reranker_model_override
+        else base_settings
+    )
 
     from deepeval.metrics import (
         AnswerRelevancyMetric,
@@ -354,6 +383,7 @@ def run_evaluation(
             retrieved_distances=retrieved_distances,
             latency_ms=rag_result.latency_ms,
             retrieval_latency_ms=rag_result.retrieval_latency_ms,
+            generation_latency_ms=rag_result.generation_latency_ms,
             source_hit=source_hit,
             faithfulness=(
                 round(float(faith_metric.score), 4) if faith_metric.score is not None else None
@@ -377,7 +407,8 @@ def run_evaluation(
     report = EvalReport(
         label=label,
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
-        generator_model=settings.gemini_model,
+        llm_provider=settings.llm_provider,
+        generator_model=settings.active_llm_model,
         embedder_provider=settings.embedder_provider,
         embedding_model=settings.active_embedding_model,
         judge_model=resolved_judge_model,
@@ -438,6 +469,7 @@ def _fmt_report_config(report: EvalReport) -> str:
     chunker_desc += ")"
     reranker_desc = report.reranker_model if report.enable_reranker else "off"
     return (
+        f"llm=`{report.llm_provider}:{report.generator_model}`, "
         f"embedder=`{report.embedder_provider}:{report.embedding_model}`, "
         f"chunker={chunker_desc}, retrieval=`{report.retrieval_mode}`, "
         f"reranker=`{reranker_desc}`, `top_k={report.top_k}`, judge=`{report.judge_model}`"
@@ -494,6 +526,15 @@ def format_comparison_markdown(before: EvalReport, after: EvalReport) -> str:
                     True,
                 )
             )
+        if b_sum.avg_generation_latency_ms is not None or a_sum.avg_generation_latency_ms is not None:
+            metric_rows.append(
+                (
+                    "AvgGenerationLatency",
+                    b_sum.avg_generation_latency_ms,
+                    a_sum.avg_generation_latency_ms,
+                    True,
+                )
+            )
 
         for metric_name, b_val, a_val, is_ms in metric_rows:
             lines.append(
@@ -535,6 +576,11 @@ def parse_args() -> argparse.Namespace:
         help="Override EVAL_JUDGE_MODEL for this benchmark run.",
     )
     parser.add_argument(
+        "--reranker-model",
+        default=None,
+        help="Override RERANKER_MODEL for this benchmark run (e.g., ms-marco-TinyBERT-L-2-v2).",
+    )
+    parser.add_argument(
         "--compare",
         nargs=2,
         type=Path,
@@ -557,4 +603,5 @@ if __name__ == "__main__":
             output_path=args.output,
             dataset_path=args.dataset,
             judge_model_name=args.judge_model,
+            reranker_model_override=args.reranker_model,
         )

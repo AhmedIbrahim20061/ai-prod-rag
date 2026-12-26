@@ -19,6 +19,17 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = Field(..., alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
+    llm_provider: Literal["gemini", "openai_compatible"] = Field(
+        default="gemini",
+        alias="LLM_PROVIDER",
+    )
+    openai_base_url: str = Field(
+        default="http://localhost:11434/v1",
+        alias="OPENAI_BASE_URL",
+    )
+    openai_api_key: str = Field(default="not-needed", alias="OPENAI_API_KEY")
+    openai_model: str = Field(default="qwen3.5:4b", alias="OPENAI_MODEL")
+    llm_timeout_seconds: float = Field(default=120.0, gt=0, alias="LLM_TIMEOUT_SECONDS")
     embedding_model: str = Field(default="gemini-embedding-001", alias="EMBEDDING_MODEL")
     embedder_provider: Literal["fastembed", "gemini"] = Field(
         default="fastembed",
@@ -76,6 +87,13 @@ class Settings(BaseSettings):
         if self.embedder_provider == "fastembed":
             return self.fastembed_model
         return self.embedding_model
+
+    @property
+    def active_llm_model(self) -> str:
+        """Return the model name for the currently active LLM provider."""
+        if self.llm_provider == "openai_compatible":
+            return self.openai_model
+        return self.gemini_model
 
 
 @lru_cache(maxsize=1)

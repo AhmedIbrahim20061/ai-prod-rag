@@ -1,8 +1,10 @@
 """Smoke tests for chunking, batching, observability toggles, evals helpers, and FastAPI."""
 
 from collections import Counter
+import json
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -15,11 +17,13 @@ from src.evals import (
     compute_source_hit,
     format_comparison_markdown,
     load_golden_dataset,
+    run_with_backoff,
     summarize_by_category,
     summarize_results,
 )
 from src.ingest import FixedSizeChunker, MarkdownHeaderChunker, build_chunker
 from src.interfaces import DocumentChunk, RetrievedChunk
+from src.llm import GeminiLLMClient, OpenAICompatibleLLMClient, build_llm_client
 from src.observability import get_tracer, init_tracing
 from src.store import BM25Index, ChromaVectorStore, GeminiEmbedder, iter_batches, reciprocal_rank_fusion
 
@@ -486,3 +490,104 @@ def test_fastembedder_local_output_shape_and_native_floats() -> None:
     assert len(query_vec) == 384
     assert all(type(x) is float for x in doc_vecs[0])
     assert all(type(x) is float for x in query_vec)
+
+
+def test_build_llm_client_config_toggles() -> None:
+    gem_settings = Settings(GEMINI_API_KEY="test-key")
+    assert gem_settings.llm_provider == "gemini"
+    assert gem_settings.active_llm_model == "gemini-3.5-flash-lite"
+    assert isinstance(build_llm_client(gem_settings), GeminiLLMClient)
+
+    oa_settings = Settings(
+        GEMINI_API_KEY="test-key",
+        LLM_PROVIDER="openai_compatible",
+        OPENAI_BASE_URL="http://localhost:8080/v1/",
+        OPENAI_MODEL="qwen3.5:4b",
+    )
+    assert oa_settings.active_llm_model == "qwen3.5:4b"
+    oa_client = build_llm_client(oa_settings)
+    assert isinstance(oa_client, OpenAICompatibleLLMClient)
+    oa_client.close()
+
+
+def test_openai_compatible_llm_client_request_and_usage() -> None:
+    captured: list[httpx.Request] = []
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        captured.append(request)
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "  Starlette [a.md]  "}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135},
+                },
+            )
+        # Second call omits `usage` completely to verify defensive span handling.
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "No usage field"}}]},
+        )
+
+    chunk = RetrievedChunk(id="a.md::0", text="FastAPI inherits from Starlette.", metadata={"source": "a.md", "chunk_index": 0}, distance=0.1)
+    with OpenAICompatibleLLMClient(
+        base_url="http://local-llm:11434/v1/",
+        api_key="super-secret-token",
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        ans1 = client.generate("What class?", [chunk])
+        ans2 = client.generate("Again?", [chunk])
+
+    assert ans1 == "Starlette [a.md]"
+    assert ans2 == "No usage field"
+    assert str(captured[0].url) == "http://local-llm:11434/v1/chat/completions"
+    assert captured[0].headers["authorization"] == "Bearer super-secret-token"
+    body = json.loads(captured[0].content.decode("utf-8"))
+    assert body["model"] == "qwen3.5:4b"
+    assert body["messages"][0]["role"] == "system"
+    assert "FastAPI inherits from Starlette." in body["messages"][1]["content"]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["connect_error", "http_500", "empty_choices", "null_content"],
+)
+def test_openai_compatible_llm_client_errors_and_empty_choices(mode: str) -> None:
+    secret = "never-leak-this-key"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if mode == "connect_error":
+            raise httpx.ConnectError("refused", request=request)
+        if mode == "http_500":
+            return httpx.Response(500, json={"error": "boom"})
+        if mode == "empty_choices":
+            return httpx.Response(200, json={"choices": []})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": None}}]})
+
+    chunk = RetrievedChunk(id="a.md::0", text="Ctx", metadata={"source": "a.md", "chunk_index": 0}, distance=0.1)
+    with OpenAICompatibleLLMClient(
+        base_url="http://local-llm:11434/v1",
+        api_key=secret,
+        model="qwen3.5:4b",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(RuntimeError) as exc_info:
+            client.generate("Hello?", [chunk])
+        assert secret not in str(exc_info.value)
+
+
+def test_run_with_backoff_fails_fast_on_daily_quota() -> None:
+    attempts = 0
+
+    def always_daily_429() -> str:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("429 RESOURCE_EXHAUSTED retryDelay: '65932s' PerDay limit exceeded")
+
+    with pytest.raises(RuntimeError, match="Daily API quota exhausted"):
+        run_with_backoff(always_daily_429, max_retries=5, max_delay_s=90.0)
+    assert attempts == 1

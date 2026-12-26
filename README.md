@@ -1,11 +1,11 @@
 # Production AI Engineering Lab — RAG API
 
-A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python across 5 engineering stages. **Stage 1 (Baseline RAG + Observability + Automated Evals + Retrieval Upgrade v2.1)** is complete, traced with **Arize Phoenix (OpenTelemetry)**, and evaluated apples-to-apples with **DeepEval**.
+A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python across 5 engineering stages. **Stage 1 (Baseline RAG + Observability + DeepEval + Retrieval Upgrade `v2.1`)** and **Stage 2 (Local ONNX Embeddings + Reranker Ablation + Vendor-Neutral OpenAI-Compatible LLM Adapter)** are complete, traced with **Arize Phoenix (OpenTelemetry)**, and evaluated with real runs.
 
 ## Roadmap
 
 - [x] **Stage 1:** Modular RAG API (`v1` → `v2` → `v2.1`), OpenTelemetry tracing (Arize Phoenix), Golden Dataset + DeepEval benchmarks
-- [ ] **Stage 2:** Local Inference Optimization & Quantization (swapping Gemini API for local vLLM / quantized models)
+- [x] **Stage 2:** Local ONNX embeddings (`FastEmbed` `BAAI/bge-small-en-v1.5`), FlashRank speed-vs-accuracy ablation (`MiniLM-L-12-v2` vs `TinyBERT-L-2-v2`), vendor-neutral `OpenAICompatibleLLMClient` (ready for vLLM / Ollama / `llama-server`)
 - [ ] **Stage 3:** AI Security & Red Teaming (prompt injection defenses, PII redaction, adversarial evals)
 - [ ] **Stage 4:** High-Performance Rust/Go Backend Acceleration (e.g., swapping Python chunker/retrieval hot paths)
 - [ ] **Stage 5:** MLOps & GPU FinOps Deployment
@@ -14,14 +14,14 @@ A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Pyth
 
 ## Architecture
 
-Every core stage sits behind a `@runtime_checkable` Python `Protocol` in [`src/interfaces.py`](src/interfaces.py) so vendors, chunkers, vector stores, and rerankers can be swapped via `.env` config without changing pipeline orchestration.
+Every core stage sits behind a `@runtime_checkable` Python `Protocol` in [`src/interfaces.py`](src/interfaces.py) so vendors, chunkers, embedders, vector stores, rerankers, and LLM backends can be swapped via `.env` config without changing pipeline orchestration.
 
 ```mermaid
 flowchart LR
     subgraph Ingestion ["Ingestion Pipeline (src/ingest.py)"]
         Raw["data/raw/ (.md, .pdf, .txt)"] --> Chunker["Chunker Protocol<br/>(MarkdownHeaderChunker / FixedSizeChunker)"]
-        Chunker --> EmbedDoc["Embedder Protocol<br/>(GeminiEmbedder: gemini-embedding-001)"]
-        EmbedDoc --> ChromaW["VectorStore Protocol<br/>(ChromaDB cosine)"]
+        Chunker --> EmbedDoc["Embedder Protocol<br/>(FastEmbedder / GeminiEmbedder)"]
+        EmbedDoc --> ChromaW["VectorStore Protocol<br/>(ChromaDB + embedder_meta.json guard)"]
         Chunker --> BM25W["LexicalStore Protocol<br/>(BM25S + JSON sidecar)"]
     end
 
@@ -31,86 +31,108 @@ flowchart LR
         Req --> Sparse["BM25S Lexical Search<br/>(score > 0.0 filter)"]
         Dense --> RRF["Reciprocal Rank Fusion<br/>(rrf_k = 60)"]
         Sparse --> RRF
-        RRF --> Rerank["Reranker Protocol<br/>(FlashRank ONNX MiniLM-L-12-v2)"]
-        Rerank --> LLM["LLMClient Protocol<br/>(GeminiLLMClient: gemini-3.5-flash-lite)"]
-        LLM --> Resp["JSON Response<br/>(answer, chunks, metadata, latency_ms)"]
+        RRF --> Rerank["Reranker Protocol<br/>(FlashRank ONNX MiniLM / TinyBERT)"]
+        Rerank --> LLM["LLMClient Protocol<br/>(GeminiLLMClient / OpenAICompatibleLLMClient)"]
+        LLM --> Resp["JSON Response<br/>(answer, chunks, retrieval_ms, generation_ms, latency_ms)"]
     end
 
     subgraph Obs ["Observability (src/observability.py)"]
-        OTel["OpenTelemetry + OpenInference<br/>(rag.query -> rag.retrieve -> bm25 / rrf / rerank)"] --> Phoenix["Arize Phoenix UI<br/>(http://localhost:6006)"]
+        OTel["OpenTelemetry + OpenInference<br/>(rag.query -> rag.retrieve -> local_embed / bm25 / rrf / rerank / llm)"] --> Phoenix["Arize Phoenix UI<br/>(http://localhost:6006)"]
     end
 
     Query -.->|"OTLP HTTP/protobuf"| OTel
 ```
 
-### Active Stack (Stage 1 `v2.1`)
+### Active Stack (`v3.1`)
 | Layer | Default Implementation | Swappable Config |
 | :--- | :--- | :--- |
 | **API** | FastAPI + Pydantic v2 (`GET /health`, `POST /ingest`, `POST /query`) | — |
 | **Chunker** | `MarkdownHeaderChunker` (1200/150, breadcrumbs, code-block safe, sibling coalescing) | `CHUNKER_STRATEGY=markdown\|fixed`, `MARKDOWN_MERGE_SIBLINGS=true\|false` |
-| **Embeddings** | `gemini-embedding-001` (3072 dims, batched by 50) | `EMBEDDING_MODEL` |
-| **Vector Store** | Persistent local ChromaDB (`data/chroma_db/`, cosine space, collection-level reset) | `VectorStore` Protocol |
+| **Embeddings** | `FastEmbedder`: `BAAI/bge-small-en-v1.5` (384-dim ONNX, local CPU, zero PyTorch) | `EMBEDDER_PROVIDER=fastembed\|gemini`, `FASTEMBED_MODEL` |
+| **Vector Store** | Persistent local ChromaDB (`data/chroma_db/`, cosine space, dim+model guard) | `VectorStore` Protocol |
 | **Lexical Store** | `bm25s` (`data/bm25_index/`, `mmap=False`, zero-score filtering) | `RETRIEVAL_MODE=hybrid\|dense` |
 | **Fusion & Reranker** | RRF (`k=60`) + local CPU FlashRank ONNX (`ms-marco-MiniLM-L-12-v2`) | `ENABLE_RERANKER=true\|false`, `RERANKER_MODEL` |
-| **Generator** | `gemini-3.5-flash-lite` (grounded system prompt citing source filenames) | `GEMINI_MODEL` |
+| **Generator** | `GeminiLLMClient` (`gemini-3.5-flash-lite`) or `OpenAICompatibleLLMClient` (HTTP `/chat/completions`) | `LLM_PROVIDER=gemini\|openai_compatible`, `OPENAI_BASE_URL`, `OPENAI_MODEL` |
 | **Tracing** | Arize Phoenix + `GoogleGenAIInstrumentor` + custom `rag.*` spans | `ENABLE_TRACING=true\|false` |
-| **Evaluation** | DeepEval (`Faithfulness`, `AnswerRelevancy`, `ContextualRecall`) + deterministic `SourceHit` | `EVAL_JUDGE_MODEL`, `--judge-model`, `--compare` |
+| **Evaluation** | DeepEval (`Faithfulness`, `AnswerRelevancy`, `ContextualRecall`) + deterministic `SourceHit` | `EVAL_JUDGE_MODEL`, `--judge-model`, `--reranker-model`, `--compare` |
 
 ---
 
-## Real Arize Phoenix Observability Insights
+## Real Benchmark Progression (`v1` → `v3.0`)
 
-Live `POST /query` traces captured in Arize Phoenix (`http://localhost:6006`) nest FastAPI, custom RAG spans (`rag.query`, `rag.retrieve`, `rag.bm25_search`, `rag.rrf_fusion`, `rag.rerank`), and auto-instrumented `google-genai` spans (`EmbedContent`, `GenerateContent`) into a single waterfall:
+All scores below come from **real completed live runs** saved in [`benchmarks/`](benchmarks/) on the 10-case curated Golden Dataset ([`data/eval/golden_dataset.json`](data/eval/golden_dataset.json): `4 factual`, `4 multi_detail`, `2 unanswerable`), derived from 4 real open-source docs in `data/raw/` (3 FastAPI tutorial docs + OWASP LLM01:2025). Every run used the exact same generator (`gemini-3.5-flash-lite`) and judge (`gemini-3.5-flash-lite`).
 
-| Traced Query (Session 2, v1) | Total `rag.latency_ms` | `rag.retrieval_latency_ms` | LLM Latency (remainder) | `GenerateContent` Tokens (prompt / completion / total) |
+| Metric / Setting | `v1_baseline` | `v2_hybrid_rerank` | `v2_1_merged_markdown` | `v3_0_local_embed` |
+| :--- | :---: | :---: | :---: | :---: |
+| **Embedder** | `gemini-embedding-001` (3072d) | `gemini-embedding-001` (3072d) | `gemini-embedding-001` (3072d) | **`bge-small-en-v1.5` (384d, local)** |
+| **Chunker (`size/overlap`)** | `fixed` (500/50) | `markdown` (1200/150, `merge=False`) | `markdown` (1200/150, `merge=True`) | `markdown` (1200/150, `merge=True`) |
+| **Indexed Chunks** | `102` | `89` | `67` | `67` |
+| **Retrieval / Reranker / `top_k`** | `dense` / `off` / `3` | `hybrid` / `MiniLM-L-12` / `5` | `hybrid` / `MiniLM-L-12` / `5` | `hybrid` / `MiniLM-L-12` / `5` |
+| **SourceHit (answerable, n=8)** | `1.0000` | `1.0000` | `1.0000` | `1.0000` |
+| **ContextualRecall (overall, n=8)** | `0.8125` | `0.9062` | `0.9062` | `0.8750` |
+| **ContextualRecall (`factual`, n=4)** | `0.8750` | `1.0000` | `1.0000` | `1.0000` |
+| **ContextualRecall (`multi_detail`, n=4)** | `0.7500` | `0.8125` | `0.8125` | `0.7500` |
+| **Faithfulness (overall, n=10)** | `1.0000` | `1.0000` | `0.9667` | **`1.0000`** |
+| **Faithfulness (`unanswerable`, n=2)** | `1.0000` | `1.0000` | `1.0000` | `1.0000` |
+| **AnswerRelevancy (raw, n=10)** | `0.7221` | `0.7179` | `0.7284` | **`0.7429`** |
+| **AnswerableRelevancy (n=8)** | `0.9027` | `0.8973` | `0.9105` | **`0.9286`** |
+| **AvgLatency (overall, n=10)** | `2484.1ms` | `2208.1ms` | `4104.1ms` | `4017.7ms` |
+| **AvgRetrievalLatency (n=10)** | — | — | — | `1251.7ms` |
+
+> **v3.0 Highlight:** 7 of 8 answerable cases (`q01`–`q07`) achieved a perfect **`1.00 / 1.00 / 1.00`** (`Faithfulness`, `AnswerRelevancy`, `ContextualRecall`) using **8× smaller local 384-dim vectors** with zero embedding API calls or rate limits.
+
+---
+
+## Module 2: Local Inference Profiling & Reranker Ablation (`v3.0` → `v3.1`)
+
+### 1. Local vs Cloud Ingestion Latency (`67` chunks)
+| Run | Embedder | Network Required | Ingest Latency |
+| :--- | :--- | :---: | :---: |
+| `v2.1` | `gemini:gemini-embedding-001` (3072-dim) | Yes (100/min limit) | `4435.68 ms` |
+| `v3.0` (cold download) | `fastembed:BAAI/bge-small-en-v1.5` (384-dim) | One-time HF download | `64982.63 ms` |
+| **`v3.0` (warm offline)** | **`fastembed:BAAI/bge-small-en-v1.5` (384-dim)** | **No (verified in offline sandbox)** | **`3130.54 ms` (-29.4%)** |
+
+### 2. Warm Retrieval Sub-Stage Breakdown (`n=5` runs, identical 15 hybrid candidates)
+- `FastEmbed.embed_query`: **`3.54 ms`**
+- `ChromaDB.query (k=15, 384d)`: **`4.01 ms`**
+- `BM25S.search (k=15)`: **`1.69 ms`**
+- `RRF fusion`: **`0.23 ms`**
+- `FlashRank ms-marco-MiniLM-L-12-v2 (15 → 5)`: **`303.35 ms`** (min `276.95`, max `361.57`)
+- `FlashRank ms-marco-TinyBERT-L-2-v2 (15 → 5)`: **`35.23 ms`** (min `27.51`, max `49.81` — **8.6× faster**)
+
+### 3. Complete 10-Query Offline Reranker Ablation (Zero API Calls)
+Running both rerankers locally across all 10 Golden Dataset queries (identical 15 hybrid candidates per query):
+
+| Reranker Model | Avg Rerank Latency | SourceHit (`n=8`) | Avg Top-5 Overlap |
+| :--- | :---: | :---: | :---: |
+| `ms-marco-MiniLM-L-12-v2` (12 layers, ~22 MB) | `1406.35 ms` | `1.0000` | baseline |
+| `ms-marco-TinyBERT-L-2-v2` (2 layers, ~3.3 MB) | **`64.66 ms` (21.75× faster)** | `1.0000` | `4.00 / 5` |
+
+- **Partial live `v3.1` DeepEval status (honest note):** Live `v3_1_tinybert_rerank` completed `q01` (`faith=1.00`, `rel=0.75`, `ctx_rec=0.50` — dropped from `1.00 / 1.00 / 1.00` under MiniLM in `v3.0`) and `q02` (`1.00 / 1.00 / 1.00`), then hit `gemini-3.5-flash-lite`'s Free Tier daily quota (`RPD`, `retryDelay=65932s`) at `q03`. `src/evals.py` now fails fast on daily quota exhaustion instead of sleeping.
+- **Recommendation:** **Keep `ms-marco-MiniLM-L-12-v2` as the default** for highest technical accuracy on multi-fact queries (it retained critical chunks on `q01`, `q03`, and `q07` that TinyBERT dropped), and switch to `RERANKER_MODEL=ms-marco-TinyBERT-L-2-v2` when deploying under strict CPU latency budgets (`<100 ms` retrieval).
+
+---
+
+## Real Arize Phoenix Trace Insights
+
+Live `POST /query` traces in Arize Phoenix (`http://localhost:6006`) nest FastAPI, custom RAG spans (`rag.query`, `rag.retrieve`, `rag.local_embed`, `rag.bm25_search`, `rag.rrf_fusion`, `rag.rerank`), and LLM spans (`GenerateContent` or `rag.openai_compat_llm`) into a single waterfall.
+
+| Traced Query (Session 2, v1 cloud embeddings) | Total `rag.latency_ms` | `rag.retrieval_latency_ms` | LLM Latency | `GenerateContent` Tokens (prompt / completion / total) |
 | :--- | :---: | :---: | :---: | :---: |
 | FastAPI `Depends()` | `1488.93 ms` | `623.38 ms` | `865.55 ms` | `475 / 200 / 675` |
 | OWASP indirect prompt injection | `1074.17 ms` | `347.01 ms` | `727.16 ms` | `430 / 162 / 592` |
-
-In v2+, `rag.retrieve` also records `rag.bm25_search`, `rag.rrf_fusion`, `rag.rerank`, raw `rag.distances`, and full chunk contents with native Python `float` scores under OpenInference `retrieval.documents.{i}.document.*` attributes.
-
----
-
-## Real Benchmark Progression (`v1` → `v2` → `v2.1`)
-
-All scores below come from **real live runs** saved in [`benchmarks/`](benchmarks/) on the 10-case curated Golden Dataset ([`data/eval/golden_dataset.json`](data/eval/golden_dataset.json): `4 factual`, `4 multi_detail`, `2 unanswerable`), derived from 4 real open-source docs in `data/raw/` (3 FastAPI tutorial docs + OWASP LLM01:2025). Every run used the exact same generator (`gemini-3.5-flash-lite`) and judge (`gemini-3.5-flash-lite`).
-
-| Metric / Setting | `v1_baseline` | `v2_hybrid_rerank` | `v2_1_merged_markdown` | Δ (`v1 → v2.1`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Chunker / `chunk_size` / `overlap`** | `fixed` (500/50) | `markdown` (1200/150, `merge=False`) | `markdown` (1200/150, `merge=True`) | — |
-| **Indexed Chunks** | `102` | `89` | `67` | `-35` |
-| **Retrieval / Reranker / `top_k`** | `dense` / `off` / `3` | `hybrid` / `FlashRank` / `5` | `hybrid` / `FlashRank` / `5` | — |
-| **SourceHit (answerable, n=8)** | `1.0000` | `1.0000` | `1.0000` | `+0.0000` |
-| **ContextualRecall (overall, n=8)** | `0.8125` | `0.9062` | `0.9062` | **`+0.0937`** |
-| **ContextualRecall (`factual`, n=4)** | `0.8750` | `1.0000` | `1.0000` | **`+0.1250`** |
-| **ContextualRecall (`multi_detail`, n=4)** | `0.7500` | `0.8125` | `0.8125` | **`+0.0625`** |
-| **Faithfulness (overall, n=10)** | `1.0000` | `1.0000` | `0.9667` | `-0.0333` |
-| **Faithfulness (`unanswerable`, n=2)** | `1.0000` | `1.0000` | `1.0000` | `+0.0000` |
-| **AnswerRelevancy (raw, n=10)** | `0.7221` | `0.7179` | `0.7284` | `+0.0063` |
-| **AnswerableRelevancy (n=8)** | `0.9027` | `0.8973` | **`0.9105`** | **`+0.0078`** |
-| **AnswerRelevancy (`factual`, n=4)** | `1.0000` | `0.9375` | `1.0000` | `+0.0000` |
-| **AnswerRelevancy (`multi_detail`, n=4)** | `0.8054` | `0.8571` | `0.8210` | `+0.0156` |
-| **AvgLatency (overall, n=10)** | `2484.1ms` | `2208.1ms` | `4104.1ms` | `+1619.9ms` |
-
-### Key Case-Level Takeaways
-- **`q01` (FastAPI `Starlette` + interactive docs):** `ContextualRecall` rose **`0.50 → 1.00`** in `v2` and stayed `1.00` in `v2.1`.
-- **`q05` (All 7 OWASP LLM01 mitigations):** In `v2`, splitting every `####` heading into a separate chunk caused `top_k=5` to drop 2 strategies (*"only five of the seven..."*). In `v2.1`, sibling-section coalescing packed all 7 strategies into 3 chunks (`md_chunk_5`–`7`), so the LLM returned **all seven** (`faith=1.00`, `rel=1.00`, `ctx_rec=1.00`).
-- **`q07` (Full FastAPI OAuth2/JWT setup):** `ContextualRecall` jumped **`0.50 → 1.00`** from `v1` to `v2`/`v2.1`.
-- **`q08` (Multi-section FastAPI Dependencies, `ctx_rec=0.25` in `v2`/`v2.1`):** All four sub-topics live under separate top-level `##` headings, which sibling coalescing intentionally does not merge. FlashRank ranked broad overview chunks above the specific `Annotated`/`Depends()`/`async` sections—pointing to **query decomposition / multi-query retrieval** as a natural future upgrade.
-- **`q09` & `q10` (Out-of-scope traps):** All three versions refused cleanly without hallucinating (`Faithfulness = 1.0000`).
 
 ---
 
 ## Honest Engineering Notes & Gotchas
 
-1. **LLM-as-a-Judge abstention penalty:** DeepEval's `AnswerRelevancyMetric` scores valid refusals (*"I cannot answer this question from the provided documents"*) as **`0.00`**—even calling Qdrant's `ef_search` "common knowledge" on `q10`. We therefore report both raw `AnswerRelevancy` (n=10) and `AnswerableRelevancy` (n=8) and skip `ContextualRecallMetric` on `unanswerable` cases (`null`).
-2. **Same-model judge leniency:** In `v1` and `v2`, `gemini-3.5-flash-lite` leniently scored `q05` as `ContextualRecall=1.00` even though the generated answer explicitly admitted the list was cut off. Using a stronger judge (`EVAL_JUDGE_MODEL=gemini-3.6-flash` is the default in [`src/config.py`](src/config.py)) helps mitigate this when server-side latency permits.
-3. **Why `gemini-3.5-flash-lite` judged these runs:** During our Session 3 benchmark window, `gemini-3.6-flash` averaged `21–30s` per single call (`504 DEADLINE_EXCEEDED` at 15s) and tripped DeepEval's `88.5s` timeout. Running with `--judge-model gemini-3.5-flash-lite` (`0.7–3.1s`) gave fast, apples-to-apples comparisons across `v1`, `v2`, and `v2.1`.
-4. **Latency variance in `v2.1`:** `v2.1` averaged `4104.1ms` vs `2208.1ms` in `v2`, driven by larger merged context windows plus transient Gemini `503 Service Unavailable` spikes during that run (e.g., `q03` spiked to `8228.0ms`).
-5. **Library & quota fixes discovered live:**
-   - **FlashRank + `tokenizers`:** `flashrank-0.2.10` calls `Tokenizer.enable_truncation()`, removed in `tokenizers-1.0.1`; [`requirements.txt`](requirements.txt) pins `tokenizers<1.0` (`0.23.3`).
+1. **LLM-as-a-Judge abstention penalty:** DeepEval's `AnswerRelevancyMetric` scores valid refusals (*"I cannot answer this question from the provided documents"*) as **`0.00`**. We therefore report both raw `AnswerRelevancy` (`n=10`) and `AnswerableRelevancy` (`n=8`) and skip `ContextualRecallMetric` on `unanswerable` cases (`null`).
+2. **Same-model judge leniency & latency:** In `v1`/`v2`, `gemini-3.5-flash-lite` leniently graded `q05` as `ContextualRecall=1.00` even when the answer said only 5 of 7 strategies appeared (`v2.1` fixed `q05` genuinely via sibling coalescing). Default `EVAL_JUDGE_MODEL` remains `gemini-3.6-flash`, while `--judge-model gemini-3.5-flash-lite` was used for apples-to-apples speed when `gemini-3.6-flash` experienced `21–30s`/call high-demand latency.
+3. **Open `q08` challenge:** All four sub-topics of `q08` live under distinct top-level `##` headings in `fastapi_dependencies.md`, which sibling coalescing intentionally keeps separate—making `q08` a natural candidate for **query decomposition / multi-query retrieval** later.
+4. **Windows / dependency notes:**
+   - **FlashRank + `tokenizers`:** [`requirements.txt`](requirements.txt) pins `tokenizers<1.0` (`0.23.3`) because `flashrank-0.2.10` calls `Tokenizer.enable_truncation()`, removed in `tokenizers-1.0.1`.
    - **`bm25s` on Windows:** Loaded with `mmap=False` to avoid file locks during re-ingestion.
-   - **Gemini Free Tier quotas:** `gemini-embedding-001` counts **each text in a batch** toward the 100/min limit. [`src/evals.py`](src/evals.py) uses `async_mode=False`, inter-metric sleep, and exponential retry backoff for `429`/`503`/`504`.
+   - **Vector-space guard:** `data/chroma_db/embedder_meta.json` validates **both** `embedding_dim` and `embedder_model` on query, failing fast with a clear re-ingest error if mismatched.
    - **Phoenix pytest plugin:** [`pytest.ini`](pytest.ini) sets `addopts = -p no:phoenix` so `pytest` runs cleanly without writing to `~/.phoenix`.
 
 ---
@@ -122,16 +144,22 @@ All scores below come from **real live runs** saved in [`benchmarks/`](benchmark
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
-Ensure `.env` contains your key (never committed; ignored by `.gitignore`):
+Minimal `.env` (never committed; ignored by `.gitignore`):
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
 ENABLE_TRACING=true
 PHOENIX_PROJECT_NAME=ai-prod-rag
 PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006/v1/traces
 EVAL_JUDGE_MODEL=gemini-3.6-flash
+
+# Optional: swap to a local OpenAI-compatible LLM (Ollama / vLLM / llama-server)
+# LLM_PROVIDER=openai_compatible
+# OPENAI_BASE_URL=http://localhost:11434/v1
+# OPENAI_API_KEY=not-needed
+# OPENAI_MODEL=qwen3.5:4b
 ```
 
-### 2. Run Tests
+### 2. Run Offline Tests
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
@@ -156,10 +184,10 @@ EVAL_JUDGE_MODEL=gemini-3.6-flash
 
 ### 6. Run & Compare DeepEval Benchmarks
 ```powershell
-# Run with default judge (gemini-3.6-flash) or override with --judge-model
-.\.venv\Scripts\python.exe -m src.evals --label my_run --output benchmarks/my_run.json --judge-model gemini-3.5-flash-lite
+# Re-run full v3.1 TinyBERT ablation once Gemini daily quota resets:
+.\.venv\Scripts\python.exe -m src.evals --label v3_1_tinybert_rerank --output benchmarks/v3_1_tinybert_rerank_eval.json --reranker-model ms-marco-TinyBERT-L-2-v2 --judge-model gemini-3.5-flash-lite
 
-# Compare any two saved benchmark runs
-.\.venv\Scripts\python.exe -m src.evals --compare benchmarks/v1_baseline_eval.json benchmarks/v2_1_merged_markdown_eval.json
-.\.venv\Scripts\python.exe -m src.evals --compare benchmarks/v2_hybrid_rerank_eval.json benchmarks/v2_1_merged_markdown_eval.json
+# Compare any two saved benchmark runs:
+.\.venv\Scripts\python.exe -m src.evals --compare benchmarks/v2_1_merged_markdown_eval.json benchmarks/v3_0_local_embed_eval.json
+.\.venv\Scripts\python.exe -m src.evals --compare benchmarks/v3_0_local_embed_eval.json benchmarks/v3_1_tinybert_rerank_eval.json
 ```

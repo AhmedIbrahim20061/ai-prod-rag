@@ -31,6 +31,7 @@ class RAGResult(BaseModel):
     chunks: list[RetrievedChunk]
     latency_ms: float
     retrieval_latency_ms: float | None = None
+    generation_latency_ms: float | None = None
 
 
 class IngestResult(BaseModel):

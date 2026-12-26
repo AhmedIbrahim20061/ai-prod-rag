@@ -1,9 +1,15 @@
-"""LLM client implementation backed by the official `google-genai` SDK."""
+"""Swappable LLM client implementations (cloud Gemini SDK and OpenAI-compatible HTTP)."""
 
+import time
+from typing import Any
+
+import httpx
 from google import genai
 from google.genai import types
 
-from src.interfaces import RetrievedChunk
+from src.config import Settings
+from src.interfaces import LLMClient, RetrievedChunk
+from src.observability import get_tracer
 
 SYSTEM_PROMPT = (
     "You are a concise, accurate technical assistant. Answer the user's question "
@@ -26,9 +32,12 @@ def format_context(chunks: list[RetrievedChunk]) -> str:
 class GeminiLLMClient:
     """Generates grounded answers with Gemini via `google-genai`."""
 
+    provider: str = "gemini"
+
     def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
         self._client = genai.Client(api_key=api_key)
         self._model = model
+        self.model_name = model
 
     def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
         """Generate an answer grounded strictly in `context_chunks`."""
@@ -43,3 +52,129 @@ class GeminiLLMClient:
             ),
         )
         return (response.text or "").strip()
+
+
+class OpenAICompatibleLLMClient:
+    """Vendor-neutral HTTP adapter for `/v1/chat/completions` backends (vLLM, Ollama, llama-server, etc.)."""
+
+    provider: str = "openai_compatible"
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434/v1",
+        api_key: str = "not-needed",
+        model: str = "qwen3.5:4b",
+        timeout_seconds: float = 120.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._endpoint = f"{base_url.rstrip('/')}/chat/completions"
+        self._api_key = api_key
+        self.model_name = model
+        self._client = httpx.Client(timeout=timeout_seconds, transport=transport)
+
+    def close(self) -> None:
+        """Close the underlying reusable HTTP client."""
+        self._client.close()
+
+    def __enter__(self) -> "OpenAICompatibleLLMClient":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
+        """Generate an answer via POST `{base_url}/chat/completions` with OTel tracing."""
+        context_block = format_context(context_chunks)
+        prompt = f"Context:\n{context_block}\n\nQuestion:\n{question}"
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+
+        tracer = get_tracer(__name__)
+        with tracer.start_as_current_span("rag.openai_compat_llm") as span:
+            span.set_attribute("openinference.span.kind", "LLM")
+            span.set_attribute("llm.provider", self.provider)
+            span.set_attribute("llm.model_name", self.model_name)
+            span.set_attribute("input.value", prompt)
+
+            t0 = time.perf_counter()
+            try:
+                response = self._client.post(self._endpoint, json=payload, headers=headers)
+                response.raise_for_status()
+            except httpx.ConnectError as exc:
+                raise RuntimeError(
+                    f"Could not connect to OpenAI-compatible LLM server at {self._endpoint} "
+                    f"(model='{self.model_name}'). Ensure the server is running and OPENAI_BASE_URL is correct."
+                ) from exc
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(
+                    f"Timed out waiting for OpenAI-compatible LLM at {self._endpoint} "
+                    f"(model='{self.model_name}'). Increase LLM_TIMEOUT_SECONDS if needed."
+                ) from exc
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError(
+                    f"OpenAI-compatible LLM at {self._endpoint} returned HTTP "
+                    f"{exc.response.status_code} for model='{self.model_name}'."
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise RuntimeError(
+                    f"HTTP error calling OpenAI-compatible LLM at {self._endpoint} "
+                    f"(model='{self.model_name}'): {type(exc).__name__}."
+                ) from exc
+
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            span.set_attribute("llm.latency_ms", latency_ms)
+
+            data = response.json()
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices:
+                raise RuntimeError(
+                    f"OpenAI-compatible LLM response from {self._endpoint} contained empty choices."
+                )
+            message = choices[0].get("message") if isinstance(choices[0], dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, str):
+                raise RuntimeError(
+                    f"OpenAI-compatible LLM response from {self._endpoint} was missing message.content."
+                )
+
+            answer = content.strip()
+            span.set_attribute("output.value", answer)
+
+            usage = data.get("usage")
+            if isinstance(usage, dict):
+                if usage.get("prompt_tokens") is not None:
+                    span.set_attribute("llm.token_count.prompt", int(usage["prompt_tokens"]))
+                if usage.get("completion_tokens") is not None:
+                    span.set_attribute(
+                        "llm.token_count.completion",
+                        int(usage["completion_tokens"]),
+                    )
+                if usage.get("total_tokens") is not None:
+                    span.set_attribute("llm.token_count.total", int(usage["total_tokens"]))
+
+            return answer
+
+
+def build_llm_client(settings: Settings) -> LLMClient:
+    """Instantiate the configured LLM client (`gemini` or `openai_compatible`)."""
+    if settings.llm_provider == "openai_compatible":
+        return OpenAICompatibleLLMClient(
+            base_url=settings.openai_base_url,
+            api_key=settings.openai_api_key,
+            model=settings.openai_model,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+    return GeminiLLMClient(
+        api_key=settings.gemini_api_key,
+        model=settings.gemini_model,
+    )
