@@ -27,6 +27,8 @@ def iter_batches(items: Sequence[T], batch_size: int) -> Iterator[list[T]]:
 class GeminiEmbedder:
     """Embedder backed by the official `google-genai` SDK using `gemini-embedding-001`."""
 
+    provider: str = "gemini"
+
     def __init__(
         self,
         api_key: str,
@@ -37,6 +39,7 @@ class GeminiEmbedder:
             raise ValueError("batch_size must be greater than 0")
         self._client = genai.Client(api_key=api_key)
         self._model = model
+        self.model_name = model
         self._batch_size = batch_size
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -71,7 +74,9 @@ class GeminiEmbedder:
 
 
 class ChromaVectorStore:
-    """Persistent local ChromaDB vector store with idempotent upserts and collection reset."""
+    """Persistent local ChromaDB vector store with idempotent upserts and embedder guard."""
+
+    _META_FILENAME = "embedder_meta.json"
 
     def __init__(
         self,
@@ -82,6 +87,9 @@ class ChromaVectorStore:
         if upsert_batch_size <= 0:
             raise ValueError("upsert_batch_size must be greater than 0")
         persist_directory.mkdir(parents=True, exist_ok=True)
+        self._persist_directory = persist_directory
+        self._meta_path = persist_directory / self._META_FILENAME
+        self._stored_meta: dict[str, str | int | None] | None = None
         self._upsert_batch_size = upsert_batch_size
         self._collection_name = collection_name
         self._client = chromadb.PersistentClient(
@@ -96,6 +104,32 @@ class ChromaVectorStore:
             metadata={"hnsw:space": "cosine"},
         )
 
+    def _load_stored_meta(self) -> dict[str, str | int | None]:
+        if self._stored_meta is not None:
+            return self._stored_meta
+        if self._meta_path.exists():
+            raw = json.loads(self._meta_path.read_text(encoding="utf-8"))
+            self._stored_meta = {
+                "embedding_dim": int(raw["embedding_dim"]) if raw.get("embedding_dim") is not None else None,
+                "embedder_model": str(raw["embedder_model"]) if raw.get("embedder_model") else None,
+                "embedder_provider": str(raw["embedder_provider"]) if raw.get("embedder_provider") else None,
+            }
+            return self._stored_meta
+
+        # Legacy collection fallback: infer vector dimension via peek(limit=1).
+        inferred_dim: int | None = None
+        if self.count() > 0:
+            sample = self._collection.peek(limit=1)
+            sample_embs = sample.get("embeddings")
+            if sample_embs is not None and len(sample_embs) > 0:
+                inferred_dim = len(sample_embs[0])
+        self._stored_meta = {
+            "embedding_dim": inferred_dim,
+            "embedder_model": None,
+            "embedder_provider": None,
+        }
+        return self._stored_meta
+
     def reset(self) -> None:
         """Delete and recreate the collection by name (no `allow_reset=True` required)."""
         try:
@@ -103,10 +137,20 @@ class ChromaVectorStore:
         except Exception:
             # Collection may not exist yet on a fresh directory.
             pass
+        if self._meta_path.exists():
+            self._meta_path.unlink()
+        self._stored_meta = None
         self._collection = self._get_or_create_collection()
 
-    def upsert(self, chunks: list[DocumentChunk], embeddings: list[list[float]]) -> int:
-        """Idempotently insert or update chunks using their deterministic IDs."""
+    def upsert(
+        self,
+        chunks: list[DocumentChunk],
+        embeddings: list[list[float]],
+        *,
+        embedder_model: str | None = None,
+        embedder_provider: str | None = None,
+    ) -> int:
+        """Idempotently insert or update chunks and persist embedder dimension/model metadata."""
         if len(chunks) != len(embeddings):
             raise ValueError(
                 f"Mismatched chunks ({len(chunks)}) and embeddings ({len(embeddings)}) counts."
@@ -125,13 +169,44 @@ class ChromaVectorStore:
                 metadatas=[c.metadata for c in chunk_batch],
                 embeddings=emb_batch,
             )
+
+        meta: dict[str, str | int | None] = {
+            "embedding_dim": int(len(embeddings[0])),
+            "embedder_model": embedder_model,
+            "embedder_provider": embedder_provider,
+        }
+        self._meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        self._stored_meta = meta
         return len(chunks)
 
-    def query(self, embedding: list[float], top_k: int) -> list[RetrievedChunk]:
-        """Return up to `top_k` closest chunks ordered by cosine distance."""
+    def query(
+        self,
+        embedding: list[float],
+        top_k: int,
+        *,
+        embedder_model: str | None = None,
+    ) -> list[RetrievedChunk]:
+        """Return up to `top_k` closest chunks after validating dimension and embedder model."""
         total = self.count()
         if total == 0 or top_k <= 0:
             return []
+
+        stored = self._load_stored_meta()
+        stored_dim = stored.get("embedding_dim")
+        stored_model = stored.get("embedder_model")
+        if isinstance(stored_dim, int) and len(embedding) != stored_dim:
+            raise ValueError(
+                f"Vector dimension mismatch: query embedding has {len(embedding)} dims, "
+                f"but ChromaDB collection '{self._collection_name}' stores {stored_dim}-dim "
+                f"vectors (model={stored_model or 'unknown'}). "
+                f"Run 'python -m src.ingest' or POST /ingest to rebuild."
+            )
+        if isinstance(stored_model, str) and embedder_model and stored_model != embedder_model:
+            raise ValueError(
+                f"Embedder model mismatch: active embedder is '{embedder_model}', "
+                f"but ChromaDB collection '{self._collection_name}' was indexed with "
+                f"'{stored_model}'. Run 'python -m src.ingest' or POST /ingest to rebuild."
+            )
 
         n_results = min(top_k, total)
         raw = self._collection.query(

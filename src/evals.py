@@ -50,6 +50,7 @@ class CaseEvalResult(BaseModel):
     retrieved_chunk_ids: list[str]
     retrieved_distances: list[float]
     latency_ms: float
+    retrieval_latency_ms: float | None = None
     source_hit: bool | None
     faithfulness: float | None = None
     faithfulness_reason: str | None = None
@@ -64,6 +65,7 @@ class MetricSummary(BaseModel):
 
     count: int
     avg_latency_ms: float | None
+    avg_retrieval_latency_ms: float | None = None
     source_hit_rate: float | None
     avg_faithfulness: float | None
     avg_answer_relevancy: float | None
@@ -77,6 +79,7 @@ class EvalReport(BaseModel):
     label: str
     timestamp_utc: str
     generator_model: str
+    embedder_provider: str = "gemini"
     embedding_model: str
     judge_model: str
     top_k: int
@@ -126,10 +129,12 @@ def summarize_results(cases: list[CaseEvalResult]) -> MetricSummary:
     ]
     recall_values = [c.contextual_recall for c in cases if c.contextual_recall is not None]
     latency_values = [c.latency_ms for c in cases]
+    ret_latency_values = [c.retrieval_latency_ms for c in cases if c.retrieval_latency_ms is not None]
 
     return MetricSummary(
         count=len(cases),
         avg_latency_ms=_mean_or_none(latency_values, digits=2),
+        avg_retrieval_latency_ms=_mean_or_none(ret_latency_values, digits=2),
         source_hit_rate=_mean_or_none(hit_values, digits=4),
         avg_faithfulness=_mean_or_none(faith_values, digits=4),
         avg_answer_relevancy=_mean_or_none(rel_values, digits=4),
@@ -220,13 +225,14 @@ def print_summary_table(report: EvalReport) -> None:
     )
     print("=" * 88)
     print(
-        f"{'ID':<5} {'Category':<14} {'Latency':>9} {'SrcHit':>8} "
+        f"{'ID':<5} {'Category':<14} {'Latency':>9} {'RetLat':>9} {'SrcHit':>8} "
         f"{'Faithful':>10} {'Relevancy':>10} {'CtxRecall':>10}"
     )
     print("-" * 88)
     for c in report.cases:
+        ret_str = _fmt(c.retrieval_latency_ms, is_ms=True) + "ms" if c.retrieval_latency_ms is not None else "n/a"
         print(
-            f"{c.id:<5} {c.category:<14} {_fmt(c.latency_ms, is_ms=True) + 'ms':>9} "
+            f"{c.id:<5} {c.category:<14} {_fmt(c.latency_ms, is_ms=True) + 'ms':>9} {ret_str:>9} "
             f"{_fmt(c.source_hit):>8} {_fmt(c.faithfulness):>10} "
             f"{_fmt(c.answer_relevancy):>10} {_fmt(c.contextual_recall):>10}"
         )
@@ -236,6 +242,7 @@ def print_summary_table(report: EvalReport) -> None:
     for cat, summary in report.by_category.items():
         print(
             f"  {cat:<14} (n={summary.count:<2})  latency={_fmt(summary.avg_latency_ms, is_ms=True)}ms  "
+            f"ret={_fmt(summary.avg_retrieval_latency_ms, is_ms=True)}ms  "
             f"src_hit={_fmt(summary.source_hit_rate)}  faith={_fmt(summary.avg_faithfulness)}  "
             f"rel={_fmt(summary.avg_answer_relevancy)}  ctx_rec={_fmt(summary.avg_contextual_recall)}"
         )
@@ -244,6 +251,7 @@ def print_summary_table(report: EvalReport) -> None:
     print("-" * 88)
     print(
         f"OVERALL (n={agg.count})      latency={_fmt(agg.avg_latency_ms, is_ms=True)}ms  "
+        f"ret={_fmt(agg.avg_retrieval_latency_ms, is_ms=True)}ms  "
         f"src_hit={_fmt(agg.source_hit_rate)}  faith={_fmt(agg.avg_faithfulness)}  "
         f"rel={_fmt(agg.avg_answer_relevancy)}  ctx_rec={_fmt(agg.avg_contextual_recall)}"
     )
@@ -345,6 +353,7 @@ def run_evaluation(
             retrieved_chunk_ids=retrieved_chunk_ids,
             retrieved_distances=retrieved_distances,
             latency_ms=rag_result.latency_ms,
+            retrieval_latency_ms=rag_result.retrieval_latency_ms,
             source_hit=source_hit,
             faithfulness=(
                 round(float(faith_metric.score), 4) if faith_metric.score is not None else None
@@ -369,7 +378,8 @@ def run_evaluation(
         label=label,
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
         generator_model=settings.gemini_model,
-        embedding_model=settings.embedding_model,
+        embedder_provider=settings.embedder_provider,
+        embedding_model=settings.active_embedding_model,
         judge_model=resolved_judge_model,
         top_k=settings.top_k,
         chunk_size=(
@@ -428,6 +438,7 @@ def _fmt_report_config(report: EvalReport) -> str:
     chunker_desc += ")"
     reranker_desc = report.reranker_model if report.enable_reranker else "off"
     return (
+        f"embedder=`{report.embedder_provider}:{report.embedding_model}`, "
         f"chunker={chunker_desc}, retrieval=`{report.retrieval_mode}`, "
         f"reranker=`{reranker_desc}`, `top_k={report.top_k}`, judge=`{report.judge_model}`"
     )
@@ -474,6 +485,15 @@ def format_comparison_markdown(before: EvalReport, after: EvalReport) -> str:
                 )
             )
         metric_rows.append(("AvgLatency", b_sum.avg_latency_ms, a_sum.avg_latency_ms, True))
+        if b_sum.avg_retrieval_latency_ms is not None or a_sum.avg_retrieval_latency_ms is not None:
+            metric_rows.append(
+                (
+                    "AvgRetrievalLatency",
+                    b_sum.avg_retrieval_latency_ms,
+                    a_sum.avg_retrieval_latency_ms,
+                    True,
+                )
+            )
 
         for metric_name, b_val, a_val, is_ms in metric_rows:
             lines.append(

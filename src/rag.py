@@ -4,6 +4,7 @@ import json
 import time
 
 from src.config import Settings, get_settings
+from src.embedder import build_embedder
 from src.interfaces import (
     Embedder,
     LexicalStore,
@@ -16,7 +17,7 @@ from src.interfaces import (
 from src.llm import GeminiLLMClient
 from src.observability import get_tracer
 from src.reranker import FlashRankReranker
-from src.store import BM25Index, ChromaVectorStore, GeminiEmbedder, reciprocal_rank_fusion
+from src.store import BM25Index, ChromaVectorStore, reciprocal_rank_fusion
 
 
 class RAGPipeline:
@@ -74,7 +75,14 @@ class RAGPipeline:
 
                 t_ret = time.perf_counter()
                 query_embedding = self._embedder.embed_query(question)
-                dense_chunks = self._vector_store.query(query_embedding, top_k=candidate_k)
+                if isinstance(self._vector_store, ChromaVectorStore):
+                    dense_chunks = self._vector_store.query(
+                        query_embedding,
+                        top_k=candidate_k,
+                        embedder_model=getattr(self._embedder, "model_name", None),
+                    )
+                else:
+                    dense_chunks = self._vector_store.query(query_embedding, top_k=candidate_k)
 
                 candidates: list[RetrievedChunk]
                 if use_hybrid and self._lexical_store is not None:
@@ -178,17 +186,14 @@ class RAGPipeline:
                 answer=answer,
                 chunks=chunks,
                 latency_ms=latency_ms,
+                retrieval_latency_ms=retrieval_latency_ms,
             )
 
 
 def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
-    """Construct the configured RAG pipeline (supports v1 dense and v2 hybrid+rerank)."""
+    """Construct the configured RAG pipeline (supports v1 dense, v2 hybrid+rerank, v3 local embed)."""
     cfg = settings or get_settings()
-    embedder = GeminiEmbedder(
-        api_key=cfg.gemini_api_key,
-        model=cfg.embedding_model,
-        batch_size=cfg.embedding_batch_size,
-    )
+    embedder = build_embedder(cfg)
     vector_store = ChromaVectorStore(
         persist_directory=cfg.chroma_dir,
         collection_name=cfg.chroma_collection,

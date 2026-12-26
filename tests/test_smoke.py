@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from src.api import app
 from src.config import Settings, get_settings
+from src.embedder import FastEmbedder, build_embedder
 from src.evals import (
     CaseEvalResult,
     EvalReport,
@@ -20,7 +21,7 @@ from src.evals import (
 from src.ingest import FixedSizeChunker, MarkdownHeaderChunker, build_chunker
 from src.interfaces import DocumentChunk, RetrievedChunk
 from src.observability import get_tracer, init_tracing
-from src.store import BM25Index, iter_batches, reciprocal_rank_fusion
+from src.store import BM25Index, ChromaVectorStore, GeminiEmbedder, iter_batches, reciprocal_rank_fusion
 
 
 @pytest.fixture(autouse=True)
@@ -419,3 +420,69 @@ def test_format_comparison_markdown_and_answerable_relevancy() -> None:
     assert "AnswerableRelevancy" in md
     assert "+0.2000" in md
     assert "+0.5000" in md
+
+
+def test_build_embedder_config_toggles() -> None:
+    fast_settings = Settings(GEMINI_API_KEY="test-key")
+    assert fast_settings.embedder_provider == "fastembed"
+    assert fast_settings.active_embedding_model == "BAAI/bge-small-en-v1.5"
+    fast_emb = build_embedder(fast_settings)
+    assert isinstance(fast_emb, FastEmbedder)
+    # Short-circuit empty input without loading ONNX model weights.
+    assert fast_emb.embed_documents([]) == []
+    assert fast_emb._model is None
+
+    gem_settings = Settings(GEMINI_API_KEY="test-key", EMBEDDER_PROVIDER="gemini")
+    assert gem_settings.active_embedding_model == "gemini-embedding-001"
+    gem_emb = build_embedder(gem_settings)
+    assert isinstance(gem_emb, GeminiEmbedder)
+
+
+def test_chroma_dimension_and_model_mismatch_guard(tmp_path: Path) -> None:
+    store = ChromaVectorStore(persist_directory=tmp_path / "chroma", collection_name="guard_test")
+    chunk = DocumentChunk(id="c1", text="Sample doc", metadata={"source": "a.md"})
+
+    store.upsert(
+        [chunk],
+        [[0.1, 0.2, 0.3, 0.4]],
+        embedder_model="model-a",
+        embedder_provider="fastembed",
+    )
+
+    with pytest.raises(ValueError, match="Vector dimension mismatch"):
+        store.query([0.1] * 8, top_k=1, embedder_model="model-a")
+
+    with pytest.raises(ValueError, match="Embedder model mismatch"):
+        store.query([0.1, 0.2, 0.3, 0.4], top_k=1, embedder_model="model-b")
+
+    # Clean reset lets a new model/dimension populate safely.
+    store.reset()
+    store.upsert(
+        [chunk],
+        [[0.1] * 8],
+        embedder_model="model-b",
+        embedder_provider="fastembed",
+    )
+    hits = store.query([0.1] * 8, top_k=1, embedder_model="model-b")
+    assert len(hits) == 1
+    assert hits[0].id == "c1"
+
+
+def test_fastembedder_local_output_shape_and_native_floats() -> None:
+    cache_dir = Path("data/fastembed_cache")
+    if not cache_dir.exists() or not any(cache_dir.iterdir()):
+        pytest.skip("data/fastembed_cache/ is not populated yet (run python -m src.ingest first).")
+
+    embedder = FastEmbedder(
+        model_name="BAAI/bge-small-en-v1.5",
+        cache_dir=cache_dir,
+        local_files_only=True,
+    )
+    doc_vecs = embedder.embed_documents(["FastAPI uses Starlette.", "JWT tokens are signed."])
+    query_vec = embedder.embed_query("What class does FastAPI inherit from?")
+
+    assert len(doc_vecs) == 2
+    assert len(doc_vecs[0]) == 384
+    assert len(query_vec) == 384
+    assert all(type(x) is float for x in doc_vecs[0])
+    assert all(type(x) is float for x in query_vec)

@@ -9,3 +9,4 @@ __pycache__/
 .deepeval/
 data/bm25_index/
 data/flashrank_cache/
+data/fastembed_cache/

@@ -9,12 +9,14 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
+from src.embedder import build_embedder
 from src.ingest import build_chunker, ingest_documents
+from src.interfaces import Embedder
 from src.llm import GeminiLLMClient
 from src.observability import init_tracing
 from src.rag import RAGPipeline
 from src.reranker import FlashRankReranker
-from src.store import BM25Index, ChromaVectorStore, GeminiEmbedder
+from src.store import BM25Index, ChromaVectorStore
 
 
 class HealthResponse(BaseModel):
@@ -22,6 +24,7 @@ class HealthResponse(BaseModel):
 
     status: str
     model: str
+    embedder_provider: str
     embedding_model: str
     chunker_strategy: str
     retrieval_mode: str
@@ -69,6 +72,7 @@ class QueryResponse(BaseModel):
     answer: str
     chunks: list[ChunkResponse]
     latency_ms: float
+    retrieval_latency_ms: float | None = None
 
 
 @lru_cache(maxsize=1)
@@ -101,14 +105,9 @@ def get_reranker() -> FlashRankReranker | None:
 
 
 @lru_cache(maxsize=1)
-def get_embedder() -> GeminiEmbedder:
-    """Return the process-cached Gemini embedder."""
-    cfg = get_settings()
-    return GeminiEmbedder(
-        api_key=cfg.gemini_api_key,
-        model=cfg.embedding_model,
-        batch_size=cfg.embedding_batch_size,
-    )
+def get_embedder() -> Embedder:
+    """Return the process-cached embedder (`fastembed` or `gemini`)."""
+    return build_embedder(get_settings())
 
 
 @lru_cache(maxsize=1)
@@ -165,7 +164,8 @@ def health(
     return HealthResponse(
         status="ok",
         model=settings.gemini_model,
-        embedding_model=settings.embedding_model,
+        embedder_provider=settings.embedder_provider,
+        embedding_model=settings.active_embedding_model,
         chunker_strategy=settings.chunker_strategy,
         retrieval_mode=settings.retrieval_mode,
         enable_reranker=settings.enable_reranker,
@@ -177,7 +177,7 @@ def health(
 def ingest(
     request: IngestRequest | None = None,
     settings: Settings = Depends(get_settings),
-    embedder: GeminiEmbedder = Depends(get_embedder),
+    embedder: Embedder = Depends(get_embedder),
     vector_store: ChromaVectorStore = Depends(get_vector_store),
     lexical_store: BM25Index = Depends(get_lexical_store),
 ) -> IngestResponse:
@@ -214,4 +214,5 @@ def query(
         answer=result.answer,
         chunks=[ChunkResponse(**c.model_dump()) for c in result.chunks],
         latency_ms=result.latency_ms,
+        retrieval_latency_ms=result.retrieval_latency_ms,
     )

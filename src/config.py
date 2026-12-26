@@ -20,6 +20,18 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(..., alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
     embedding_model: str = Field(default="gemini-embedding-001", alias="EMBEDDING_MODEL")
+    embedder_provider: Literal["fastembed", "gemini"] = Field(
+        default="fastembed",
+        alias="EMBEDDER_PROVIDER",
+    )
+    fastembed_model: str = Field(
+        default="BAAI/bge-small-en-v1.5",
+        alias="FASTEMBED_MODEL",
+    )
+    fastembed_cache_dir: Path = Field(
+        default=Path("data/fastembed_cache"),
+        alias="FASTEMBED_CACHE_DIR",
+    )
     eval_judge_model: str = Field(default="gemini-3.6-flash", alias="EVAL_JUDGE_MODEL")
     embedding_batch_size: int = Field(default=50, ge=1)
     chunk_size: int = Field(default=500, ge=1)
@@ -57,6 +69,13 @@ class Settings(BaseSettings):
         default="http://localhost:6006/v1/traces",
         alias="PHOENIX_COLLECTOR_ENDPOINT",
     )
+
+    @property
+    def active_embedding_model(self) -> str:
+        """Return the model name for the currently active embedder provider."""
+        if self.embedder_provider == "fastembed":
+            return self.fastembed_model
+        return self.embedding_model
 
 
 @lru_cache(maxsize=1)

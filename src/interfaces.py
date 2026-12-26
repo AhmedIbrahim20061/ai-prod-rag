@@ -30,6 +30,7 @@ class RAGResult(BaseModel):
     answer: str
     chunks: list[RetrievedChunk]
     latency_ms: float
+    retrieval_latency_ms: float | None = None
 
 
 class IngestResult(BaseModel):

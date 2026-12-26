@@ -8,6 +8,7 @@ from pathlib import Path
 from pypdf import PdfReader
 
 from src.config import Settings, get_settings
+from src.embedder import build_embedder
 from src.interfaces import (
     Chunker,
     DocumentChunk,
@@ -16,7 +17,7 @@ from src.interfaces import (
     LexicalStore,
     VectorStore,
 )
-from src.store import BM25Index, ChromaVectorStore, GeminiEmbedder
+from src.store import BM25Index, ChromaVectorStore
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".md", ".txt"})
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
@@ -429,7 +430,15 @@ def ingest_documents(
     embeddings = embedder.embed_documents([chunk.text for chunk in all_chunks])
     if reset_store:
         vector_store.reset()
-    upserted = vector_store.upsert(all_chunks, embeddings)
+    if isinstance(vector_store, ChromaVectorStore):
+        upserted = vector_store.upsert(
+            all_chunks,
+            embeddings,
+            embedder_model=getattr(embedder, "model_name", None),
+            embedder_provider=getattr(embedder, "provider", None),
+        )
+    else:
+        upserted = vector_store.upsert(all_chunks, embeddings)
 
     if lexical_store is not None:
         lexical_store.build(all_chunks)
@@ -453,11 +462,7 @@ def run_default_ingestion(
     cfg = settings or get_settings()
     target_dir = raw_dir or cfg.raw_data_dir
     chunker = build_chunker(cfg)
-    embedder = GeminiEmbedder(
-        api_key=cfg.gemini_api_key,
-        model=cfg.embedding_model,
-        batch_size=cfg.embedding_batch_size,
-    )
+    embedder = build_embedder(cfg)
     vector_store = ChromaVectorStore(
         persist_directory=cfg.chroma_dir,
         collection_name=cfg.chroma_collection,
