@@ -1,20 +1,32 @@
-"""Document loading, naive fixed-size chunking, and ingestion CLI."""
+"""Document loading, v1 fixed-size & v2 Markdown-aware chunking, and ingestion CLI."""
 
 import json
+import re
 import time
 from pathlib import Path
 
 from pypdf import PdfReader
 
 from src.config import Settings, get_settings
-from src.interfaces import Chunker, DocumentChunk, Embedder, IngestResult, VectorStore
-from src.store import ChromaVectorStore, GeminiEmbedder
+from src.interfaces import (
+    Chunker,
+    DocumentChunk,
+    Embedder,
+    IngestResult,
+    LexicalStore,
+    VectorStore,
+)
+from src.store import BM25Index, ChromaVectorStore, GeminiEmbedder
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".md", ".txt"})
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+_ANCHOR_RE = re.compile(r"\s*\{#?[^}]+\}\s*$")
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 class FixedSizeChunker:
-    """Naive fixed-size character chunker with configurable sliding overlap."""
+    """Naive fixed-size character chunker with configurable sliding overlap (v1 baseline)."""
 
     def __init__(self, chunk_size: int = 500, chunk_overlap: int = 50) -> None:
         if chunk_size <= 0:
@@ -61,6 +73,236 @@ class FixedSizeChunker:
         return chunks
 
 
+class MarkdownHeaderChunker:
+    """Structure-aware chunker splitting Markdown by headings while keeping code blocks intact."""
+
+    def __init__(self, chunk_size: int = 1200, chunk_overlap: int = 150) -> None:
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+        if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+            raise ValueError("chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size")
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+        self._fallback = FixedSizeChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
+    def _split_into_sections(self, text: str) -> list[tuple[list[str], str]]:
+        """Parse Markdown into `(heading_titles, section_body)` pairs outside code fences."""
+        heading_stack: list[tuple[int, str]] = []
+        sections: list[tuple[list[str], str]] = []
+        current_lines: list[str] = []
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+
+        def flush() -> None:
+            body = "\n".join(current_lines).strip()
+            if body:
+                titles = [title for _, title in heading_stack]
+                sections.append((titles, body))
+            current_lines.clear()
+
+        for line in text.splitlines():
+            fence_match = _FENCE_RE.match(line.lstrip())
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_fence:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len:
+                    in_fence = False
+                current_lines.append(line)
+                continue
+
+            if not in_fence:
+                heading_match = _HEADING_RE.match(line)
+                if heading_match:
+                    flush()
+                    level = len(heading_match.group(1))
+                    raw_title = heading_match.group(2).strip()
+                    clean_title = _ANCHOR_RE.sub("", raw_title).strip()
+                    while heading_stack and heading_stack[-1][0] >= level:
+                        heading_stack.pop()
+                    heading_stack.append((level, clean_title))
+                    continue
+
+            current_lines.append(line)
+
+        flush()
+        return sections
+
+    def _split_into_blocks(self, body: str) -> list[str]:
+        """Split a section body into paragraphs while keeping fenced code blocks atomic."""
+        blocks: list[str] = []
+        buffer: list[str] = []
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+
+        def flush() -> None:
+            block = "\n".join(buffer).strip()
+            if block:
+                blocks.append(block)
+            buffer.clear()
+
+        for line in body.splitlines():
+            fence_match = _FENCE_RE.match(line.lstrip())
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_fence:
+                    flush()
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    buffer.append(line)
+                elif marker[0] == fence_char and len(marker) >= fence_len:
+                    buffer.append(line)
+                    in_fence = False
+                    flush()
+                else:
+                    buffer.append(line)
+                continue
+
+            if in_fence:
+                buffer.append(line)
+            elif not line.strip():
+                flush()
+            else:
+                buffer.append(line)
+
+        flush()
+        return blocks
+
+    def _split_oversized_block(self, block: str, budget: int) -> list[str]:
+        """Split a single oversized block on sentence boundaries, then hard slices."""
+        if len(block) <= budget:
+            return [block]
+
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(block) if s.strip()]
+        if len(sentences) <= 1:
+            return self._hard_slice(block, budget)
+
+        parts: list[str] = []
+        current = ""
+        for sentence in sentences:
+            if len(sentence) > budget:
+                if current:
+                    parts.append(current)
+                    current = ""
+                parts.extend(self._hard_slice(sentence, budget))
+                continue
+            candidate = f"{current} {sentence}".strip() if current else sentence
+            if len(candidate) <= budget:
+                current = candidate
+            else:
+                if current:
+                    parts.append(current)
+                current = sentence
+        if current:
+            parts.append(current)
+        return parts
+
+    def _hard_slice(self, text: str, budget: int) -> list[str]:
+        overlap = min(self.chunk_overlap, max(0, budget // 4))
+        step = max(1, budget - overlap)
+        slices: list[str] = []
+        start = 0
+        while start < len(text):
+            end = min(start + budget, len(text))
+            part = text[start:end].strip()
+            if part:
+                slices.append(part)
+            if end >= len(text):
+                break
+            start += step
+        return slices
+
+    def _pack_blocks(self, blocks: list[str], budget: int) -> list[str]:
+        """Pack atomic blocks into bounded chunks with trailing section overlap."""
+        expanded: list[str] = []
+        for block in blocks:
+            if len(block) <= budget:
+                expanded.append(block)
+            else:
+                expanded.extend(self._split_oversized_block(block, budget))
+
+        packed: list[str] = []
+        current = ""
+        for block in expanded:
+            candidate = f"{current}\n\n{block}" if current else block
+            if len(candidate) <= budget:
+                current = candidate
+            else:
+                if current:
+                    packed.append(current)
+                if self.chunk_overlap > 0 and current:
+                    tail = current[-self.chunk_overlap :].lstrip()
+                    with_overlap = f"{tail}\n\n{block}" if tail else block
+                    current = with_overlap if len(with_overlap) <= budget else block
+                else:
+                    current = block
+        if current:
+            packed.append(current)
+        return packed
+
+    def chunk(self, text: str, source: str) -> list[DocumentChunk]:
+        """Split Markdown by headings with breadcrumbs; fall back to fixed-size for other files."""
+        if not text or not text.strip():
+            return []
+
+        normalized_source = source.replace("\\", "/")
+        if not normalized_source.lower().endswith(".md"):
+            return self._fallback.chunk(text, normalized_source)
+
+        sections = self._split_into_sections(text)
+        if not sections:
+            return self._fallback.chunk(text, normalized_source)
+
+        chunks: list[DocumentChunk] = []
+        idx = 0
+        for titles, body in sections:
+            heading_path = " > ".join(titles)
+            breadcrumb = (
+                f"[{normalized_source} | {heading_path}]\n"
+                if heading_path
+                else f"[{normalized_source}]\n"
+            )
+            body_budget = max(120, self.chunk_size - len(breadcrumb))
+            blocks = self._split_into_blocks(body)
+            bodies = self._pack_blocks(blocks, body_budget)
+
+            for chunk_body in bodies:
+                full_text = f"{breadcrumb}{chunk_body}"
+                chunks.append(
+                    DocumentChunk(
+                        id=f"{normalized_source}::md_chunk_{idx}",
+                        text=full_text,
+                        metadata={
+                            "source": normalized_source,
+                            "chunk_index": idx,
+                            "heading_path": heading_path,
+                            "char_count": len(full_text),
+                        },
+                    )
+                )
+                idx += 1
+
+        return chunks
+
+
+def build_chunker(settings: Settings) -> Chunker:
+    """Instantiate the configured chunker (`markdown` or `fixed`)."""
+    if settings.chunker_strategy == "markdown":
+        return MarkdownHeaderChunker(
+            chunk_size=settings.markdown_chunk_size,
+            chunk_overlap=settings.markdown_chunk_overlap,
+        )
+    return FixedSizeChunker(
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+    )
+
+
 def load_document(path: Path) -> str:
     """Read text content from a `.md`, `.txt`, or `.pdf` file."""
     suffix = path.suffix.lower()
@@ -77,8 +319,10 @@ def ingest_documents(
     chunker: Chunker,
     embedder: Embedder,
     vector_store: VectorStore,
+    lexical_store: LexicalStore | None = None,
+    reset_store: bool = True,
 ) -> IngestResult:
-    """Load, chunk, embed, and upsert all supported documents under `raw_dir`."""
+    """Load, chunk, embed, and index all supported documents into ChromaDB and BM25S."""
     t0 = time.perf_counter()
     if not raw_dir.exists() or not raw_dir.is_dir():
         raise FileNotFoundError(f"Raw data directory does not exist: {raw_dir}")
@@ -87,7 +331,9 @@ def ingest_documents(
         p for p in raw_dir.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
     )
     if not files:
-        raise ValueError(f"No supported documents ({', '.join(sorted(SUPPORTED_EXTENSIONS))}) found in {raw_dir}")
+        raise ValueError(
+            f"No supported documents ({', '.join(sorted(SUPPORTED_EXTENSIONS))}) found in {raw_dir}"
+        )
 
     all_chunks: list[DocumentChunk] = []
     sources: list[str] = []
@@ -100,7 +346,13 @@ def ingest_documents(
             sources.append(rel_source)
 
     embeddings = embedder.embed_documents([chunk.text for chunk in all_chunks])
+    if reset_store:
+        vector_store.reset()
     upserted = vector_store.upsert(all_chunks, embeddings)
+
+    if lexical_store is not None:
+        lexical_store.build(all_chunks)
+
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     return IngestResult(
@@ -116,10 +368,10 @@ def run_default_ingestion(
     raw_dir: Path | None = None,
     settings: Settings | None = None,
 ) -> IngestResult:
-    """Run ingestion using configured defaults and persistent ChromaDB."""
+    """Run ingestion using configured defaults for chunker, ChromaDB, and BM25S."""
     cfg = settings or get_settings()
     target_dir = raw_dir or cfg.raw_data_dir
-    chunker = FixedSizeChunker(chunk_size=cfg.chunk_size, chunk_overlap=cfg.chunk_overlap)
+    chunker = build_chunker(cfg)
     embedder = GeminiEmbedder(
         api_key=cfg.gemini_api_key,
         model=cfg.embedding_model,
@@ -129,11 +381,14 @@ def run_default_ingestion(
         persist_directory=cfg.chroma_dir,
         collection_name=cfg.chroma_collection,
     )
+    lexical_store = BM25Index(persist_directory=cfg.bm25_dir)
     return ingest_documents(
         raw_dir=target_dir,
         chunker=chunker,
         embedder=embedder,
         vector_store=vector_store,
+        lexical_store=lexical_store,
+        reset_store=True,
     )
 
 

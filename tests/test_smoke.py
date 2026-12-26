@@ -10,14 +10,17 @@ from src.api import app
 from src.config import Settings, get_settings
 from src.evals import (
     CaseEvalResult,
+    EvalReport,
     compute_source_hit,
+    format_comparison_markdown,
     load_golden_dataset,
     summarize_by_category,
     summarize_results,
 )
-from src.ingest import FixedSizeChunker
+from src.ingest import FixedSizeChunker, MarkdownHeaderChunker, build_chunker
+from src.interfaces import DocumentChunk, RetrievedChunk
 from src.observability import get_tracer, init_tracing
-from src.store import iter_batches
+from src.store import BM25Index, iter_batches, reciprocal_rank_fusion
 
 
 @pytest.fixture(autouse=True)
@@ -186,3 +189,177 @@ def test_summarize_results_excludes_none_values() -> None:
     assert list(by_cat.keys()) == ["factual", "multi_detail", "unanswerable"]
     assert by_cat["unanswerable"].avg_contextual_recall is None
     assert by_cat["unanswerable"].source_hit_rate is None
+    assert summary.avg_answerable_relevancy == 0.7
+
+
+def test_markdown_header_chunker_breadcrumbs_and_code_blocks() -> None:
+    md_text = (
+        "# Security { #security }\n\n"
+        "Overview paragraph.\n\n"
+        "## JWT Tokens { #jwt-tokens }\n\n"
+        "Use signed tokens.\n\n"
+        "```python\n"
+        "# this comment is not a heading\n"
+        "def verify():\n"
+        "    return True\n"
+        "```\n\n"
+        "### Expiration\n\n"
+        "Always expire access tokens quickly. " * 40
+    )
+    chunker = MarkdownHeaderChunker(chunk_size=400, chunk_overlap=50)
+    chunks = chunker.chunk(md_text, source="docs/auth.md")
+
+    assert len(chunks) >= 3
+    assert chunks[0].id == "docs/auth.md::md_chunk_0"
+    assert chunks[0].text.startswith("[docs/auth.md | Security]")
+    assert "{ #security }" not in chunks[0].text
+
+    jwt_chunks = [c for c in chunks if "Security > JWT Tokens" == c.metadata["heading_path"]]
+    assert jwt_chunks
+    assert "# this comment is not a heading" in jwt_chunks[0].text
+    assert "def verify():" in jwt_chunks[0].text
+
+    # Oversized section splits cleanly and retains breadcrumb prefix on every chunk.
+    exp_chunks = [c for c in chunks if c.metadata["heading_path"] == "Security > JWT Tokens > Expiration"]
+    assert len(exp_chunks) >= 2
+    assert all(c.text.startswith("[docs/auth.md | Security > JWT Tokens > Expiration]") for c in exp_chunks)
+
+    # Non-Markdown files fall back cleanly to FixedSizeChunker.
+    txt_chunks = chunker.chunk("Plain text document " * 30, source="notes.txt")
+    assert txt_chunks
+    assert txt_chunks[0].id == "notes.txt::chunk_0"
+
+
+def test_reciprocal_rank_fusion_math_and_deduplication() -> None:
+    c_a = RetrievedChunk(id="a", text="alpha", metadata={"source": "s1.md"}, distance=0.1, score=0.9)
+    c_b = RetrievedChunk(id="b", text="beta", metadata={"source": "s1.md"}, distance=0.2, score=0.8)
+    c_c = RetrievedChunk(
+        id="c",
+        text="gamma",
+        metadata={"source": "s2.md", "bm25_score": 2.5},
+        distance=1.0,
+        score=2.5,
+    )
+    c_b_bm25 = RetrievedChunk(
+        id="b",
+        text="beta",
+        metadata={"source": "s1.md", "bm25_score": 3.1},
+        distance=1.0,
+        score=3.1,
+    )
+
+    fused = reciprocal_rank_fusion([[c_a, c_b], [c_c, c_b_bm25]], rrf_k=60, top_k=2)
+
+    assert len(fused) == 2
+    assert [c.id for c in fused] == ["b", "a"]
+    assert fused[0].score == pytest.approx(1.0 / 62 + 1.0 / 62, abs=1e-6)
+    assert fused[0].distance == 0.2  # Preserved real dense distance
+    assert fused[0].metadata["bm25_score"] == 3.1
+    assert fused[1].score == pytest.approx(1.0 / 61, abs=1e-6)
+
+
+def test_bm25_index_filters_zero_scores_and_clamps_k(tmp_path: Path) -> None:
+    index = BM25Index(persist_directory=tmp_path / "bm25")
+    docs = [
+        DocumentChunk(id="d1", text="FastAPI uses Depends for dependency injection", metadata={"source": "a.md"}),
+        DocumentChunk(id="d2", text="JWT tokens are signed with HS256 using PyJWT", metadata={"source": "b.md"}),
+        DocumentChunk(id="d3", text="Indirect prompt injection comes from external files", metadata={"source": "c.md"}),
+    ]
+    assert index.build(docs) == 3
+
+    reloaded = BM25Index(persist_directory=tmp_path / "bm25")
+    assert reloaded.count() == 3
+
+    hits = reloaded.search("PyJWT HS256 tokens", top_k=10)
+    assert hits
+    assert hits[0].id == "d2"
+    assert all(isinstance(h.score, float) and h.score > 0.0 for h in hits)
+
+    # Zero-match query must clamp k and return [] with no fake padding.
+    assert reloaded.search("xylophone quantum banana", top_k=10) == []
+
+
+def test_v2_config_toggles() -> None:
+    v2_settings = Settings(GEMINI_API_KEY="test-key")
+    assert v2_settings.chunker_strategy == "markdown"
+    assert v2_settings.retrieval_mode == "hybrid"
+    assert v2_settings.enable_reranker is True
+    assert isinstance(build_chunker(v2_settings), MarkdownHeaderChunker)
+
+    v1_settings = Settings(
+        GEMINI_API_KEY="test-key",
+        CHUNKER_STRATEGY="fixed",
+        RETRIEVAL_MODE="dense",
+        ENABLE_RERANKER=False,
+    )
+    assert isinstance(build_chunker(v1_settings), FixedSizeChunker)
+
+
+def test_format_comparison_markdown_and_answerable_relevancy() -> None:
+    base_case = CaseEvalResult(
+        id="q1",
+        category="factual",
+        input="q1",
+        expected_output="e1",
+        actual_output="a1",
+        expected_sources=["a.md"],
+        retrieved_sources=["a.md"],
+        retrieved_chunk_ids=["a.md::chunk_0"],
+        retrieved_distances=[0.2],
+        latency_ms=1000.0,
+        source_hit=True,
+        faithfulness=1.0,
+        answer_relevancy=0.8,
+        contextual_recall=0.5,
+    )
+    unans_case = CaseEvalResult(
+        id="q2",
+        category="unanswerable",
+        input="q2",
+        expected_output="e2",
+        actual_output="cannot answer",
+        expected_sources=[],
+        retrieved_sources=["a.md"],
+        retrieved_chunk_ids=["a.md::chunk_1"],
+        retrieved_distances=[0.5],
+        latency_ms=800.0,
+        source_hit=None,
+        faithfulness=1.0,
+        answer_relevancy=0.0,
+        contextual_recall=None,
+    )
+    improved_case = base_case.model_copy(update={"answer_relevancy": 1.0, "contextual_recall": 1.0})
+
+    before = EvalReport(
+        label="v1",
+        timestamp_utc="2026-01-01T00:00:00Z",
+        generator_model="gen",
+        embedding_model="emb",
+        judge_model="judge",
+        top_k=3,
+        chunk_size=500,
+        chunk_overlap=50,
+        dataset_path="ds.json",
+        aggregate=summarize_results([base_case, unans_case]),
+        by_category=summarize_by_category([base_case, unans_case]),
+        cases=[base_case, unans_case],
+    )
+    after = before.model_copy(
+        update={
+            "label": "v2",
+            "chunker_strategy": "markdown",
+            "retrieval_mode": "hybrid",
+            "enable_reranker": True,
+            "reranker_model": "ms-marco-MiniLM-L-12-v2",
+            "top_k": 5,
+            "aggregate": summarize_results([improved_case, unans_case]),
+            "by_category": summarize_by_category([improved_case, unans_case]),
+            "cases": [improved_case, unans_case],
+        }
+    )
+
+    md = format_comparison_markdown(before, after)
+    assert "Benchmark Comparison: `v1` vs `v2`" in md
+    assert "AnswerableRelevancy" in md
+    assert "+0.2000" in md
+    assert "+0.5000" in md

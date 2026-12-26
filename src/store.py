@@ -1,5 +1,7 @@
-"""Embedding and vector store implementations using Gemini and persistent ChromaDB."""
+"""Embedding, vector store, BM25 lexical index, and RRF fusion implementations."""
 
+import json
+import shutil
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TypeVar
@@ -69,7 +71,7 @@ class GeminiEmbedder:
 
 
 class ChromaVectorStore:
-    """Persistent local ChromaDB vector store with idempotent upserts."""
+    """Persistent local ChromaDB vector store with idempotent upserts and collection reset."""
 
     def __init__(
         self,
@@ -81,14 +83,27 @@ class ChromaVectorStore:
             raise ValueError("upsert_batch_size must be greater than 0")
         persist_directory.mkdir(parents=True, exist_ok=True)
         self._upsert_batch_size = upsert_batch_size
+        self._collection_name = collection_name
         self._client = chromadb.PersistentClient(
             path=str(persist_directory),
             settings=ChromaSettings(anonymized_telemetry=False),
         )
-        self._collection = self._client.get_or_create_collection(
-            name=collection_name,
+        self._collection = self._get_or_create_collection()
+
+    def _get_or_create_collection(self) -> chromadb.Collection:
+        return self._client.get_or_create_collection(
+            name=self._collection_name,
             metadata={"hnsw:space": "cosine"},
         )
+
+    def reset(self) -> None:
+        """Delete and recreate the collection by name (no `allow_reset=True` required)."""
+        try:
+            self._client.delete_collection(name=self._collection_name)
+        except Exception:
+            # Collection may not exist yet on a fresh directory.
+            pass
+        self._collection = self._get_or_create_collection()
 
     def upsert(self, chunks: list[DocumentChunk], embeddings: list[list[float]]) -> int:
         """Idempotently insert or update chunks using their deterministic IDs."""
@@ -115,7 +130,7 @@ class ChromaVectorStore:
     def query(self, embedding: list[float], top_k: int) -> list[RetrievedChunk]:
         """Return up to `top_k` closest chunks ordered by cosine distance."""
         total = self.count()
-        if total == 0:
+        if total == 0 or top_k <= 0:
             return []
 
         n_results = min(top_k, total)
@@ -132,12 +147,14 @@ class ChromaVectorStore:
 
         results: list[RetrievedChunk] = []
         for chunk_id, doc_text, meta, dist in zip(ids, docs, metas, dists, strict=True):
+            dist_val = round(float(dist), 6)
             results.append(
                 RetrievedChunk(
                     id=chunk_id,
                     text=doc_text,
                     metadata=dict(meta or {}),
-                    distance=round(float(dist), 6),
+                    distance=dist_val,
+                    score=round(1.0 - dist_val, 6),
                 )
             )
         return results
@@ -145,3 +162,182 @@ class ChromaVectorStore:
     def count(self) -> int:
         """Return the number of indexed chunks currently in the collection."""
         return int(self._collection.count())
+
+
+class BM25Index:
+    """Persistent lightweight lexical index backed by `bm25s` and a JSON chunk sidecar."""
+
+    _CHUNKS_FILENAME = "chunks.json"
+
+    def __init__(self, persist_directory: Path) -> None:
+        self._persist_directory = persist_directory
+        self._retriever: object | None = None
+        self._chunks: list[DocumentChunk] = []
+        self._loaded = False
+
+    def build(self, chunks: list[DocumentChunk]) -> int:
+        """Rebuild and persist the BM25 index cleanly from `chunks`."""
+        import bm25s
+
+        if self._persist_directory.exists():
+            shutil.rmtree(self._persist_directory)
+        self._persist_directory.mkdir(parents=True, exist_ok=True)
+
+        self._chunks = list(chunks)
+        chunks_path = self._persist_directory / self._CHUNKS_FILENAME
+        chunks_path.write_text(
+            json.dumps([c.model_dump() for c in self._chunks], indent=2),
+            encoding="utf-8",
+        )
+
+        if not self._chunks:
+            self._retriever = None
+            self._loaded = True
+            return 0
+
+        corpus_tokens = bm25s.tokenize(
+            [c.text for c in self._chunks],
+            stopwords="en",
+            show_progress=False,
+        )
+        retriever = bm25s.BM25()
+        retriever.index(corpus_tokens, show_progress=False)
+        retriever.save(str(self._persist_directory))
+
+        self._retriever = retriever
+        self._loaded = True
+        return len(self._chunks)
+
+    def reload(self) -> None:
+        """Load the persisted BM25 index and chunk sidecar into memory."""
+        import bm25s
+
+        chunks_path = self._persist_directory / self._CHUNKS_FILENAME
+        if not chunks_path.exists():
+            self._retriever = None
+            self._chunks = []
+            self._loaded = True
+            return
+
+        raw_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+        self._chunks = [DocumentChunk.model_validate(item) for item in raw_chunks]
+        if not self._chunks:
+            self._retriever = None
+            self._loaded = True
+            return
+
+        # Keep mmap=False on Windows to avoid file-lock conflicts on re-ingestion.
+        self._retriever = bm25s.BM25.load(
+            str(self._persist_directory),
+            load_corpus=False,
+            mmap=False,
+        )
+        self._loaded = True
+
+    def _ensure_loaded(self) -> None:
+        if not self._loaded:
+            self.reload()
+
+    def search(self, query: str, top_k: int) -> list[RetrievedChunk]:
+        """Return up to `top_k` positive-scoring BM25 matches (no zero-score padding)."""
+        import bm25s
+
+        self._ensure_loaded()
+        corpus_size = len(self._chunks)
+        if self._retriever is None or corpus_size == 0 or top_k <= 0 or not query.strip():
+            return []
+
+        k = min(top_k, corpus_size)
+        query_tokens = bm25s.tokenize([query], stopwords="en", show_progress=False)
+        token_ids = query_tokens.ids[0] if hasattr(query_tokens, "ids") else query_tokens[0]
+        if len(token_ids) == 0:
+            return []
+
+        indices, scores = self._retriever.retrieve(  # type: ignore[attr-defined]
+            query_tokens,
+            k=k,
+            show_progress=False,
+        )
+
+        results: list[RetrievedChunk] = []
+        for raw_idx, raw_score in zip(indices[0], scores[0], strict=True):
+            bm25_score = float(raw_score)
+            if bm25_score <= 0.0:
+                continue
+            chunk = self._chunks[int(raw_idx)]
+            rounded_score = round(bm25_score, 6)
+            metadata = dict(chunk.metadata)
+            metadata["bm25_score"] = rounded_score
+            results.append(
+                RetrievedChunk(
+                    id=chunk.id,
+                    text=chunk.text,
+                    metadata=metadata,
+                    distance=1.0,
+                    score=rounded_score,
+                )
+            )
+        return results
+
+    def count(self) -> int:
+        """Return the number of chunks in the BM25 index."""
+        self._ensure_loaded()
+        return len(self._chunks)
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: Sequence[Sequence[RetrievedChunk]],
+    rrf_k: int = 60,
+    top_k: int | None = None,
+) -> list[RetrievedChunk]:
+    """Merge ranked retrieval lists using Reciprocal Rank Fusion (RRF)."""
+    if rrf_k <= 0:
+        raise ValueError("rrf_k must be greater than 0")
+
+    rrf_scores: dict[str, float] = {}
+    first_seen: dict[str, int] = {}
+    best_chunks: dict[str, RetrievedChunk] = {}
+    has_real_distance: dict[str, bool] = {}
+    counter = 0
+
+    for ranked in ranked_lists:
+        for rank_idx, chunk in enumerate(ranked, start=1):
+            cid = chunk.id
+            if cid not in first_seen:
+                first_seen[cid] = counter
+                counter += 1
+                rrf_scores[cid] = 0.0
+                best_chunks[cid] = chunk.model_copy(deep=True)
+                has_real_distance[cid] = chunk.distance < 1.0 or "bm25_score" not in chunk.metadata
+            else:
+                merged_meta = dict(best_chunks[cid].metadata)
+                merged_meta.update(chunk.metadata)
+                best_chunks[cid].metadata = merged_meta
+                if not has_real_distance[cid] and "bm25_score" not in chunk.metadata:
+                    best_chunks[cid].distance = float(chunk.distance)
+                    has_real_distance[cid] = True
+
+            rrf_scores[cid] += 1.0 / (rrf_k + rank_idx)
+
+    ordered_ids = sorted(
+        rrf_scores.keys(),
+        key=lambda cid: (-rrf_scores[cid], first_seen[cid]),
+    )
+    if top_k is not None:
+        ordered_ids = ordered_ids[: max(0, top_k)]
+
+    fused: list[RetrievedChunk] = []
+    for cid in ordered_ids:
+        score = round(float(rrf_scores[cid]), 6)
+        chunk = best_chunks[cid]
+        chunk.metadata["rrf_score"] = score
+        fused.append(
+            RetrievedChunk(
+                id=chunk.id,
+                text=chunk.text,
+                metadata=chunk.metadata,
+                distance=float(chunk.distance),
+                score=score,
+            )
+        )
+    return fused

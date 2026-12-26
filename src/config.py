@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,10 +24,32 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=50, ge=1)
     chunk_size: int = Field(default=500, ge=1)
     chunk_overlap: int = Field(default=50, ge=0)
-    top_k: int = Field(default=3, ge=1, le=20)
+    chunker_strategy: Literal["markdown", "fixed"] = Field(
+        default="markdown",
+        alias="CHUNKER_STRATEGY",
+    )
+    markdown_chunk_size: int = Field(default=1200, ge=100, alias="MARKDOWN_CHUNK_SIZE")
+    markdown_chunk_overlap: int = Field(default=150, ge=0, alias="MARKDOWN_CHUNK_OVERLAP")
+    retrieval_mode: Literal["hybrid", "dense"] = Field(
+        default="hybrid",
+        alias="RETRIEVAL_MODE",
+    )
+    hybrid_candidate_k: int = Field(default=15, ge=1, le=100, alias="HYBRID_CANDIDATE_K")
+    rrf_k: int = Field(default=60, ge=1, alias="RRF_K")
+    enable_reranker: bool = Field(default=True, alias="ENABLE_RERANKER")
+    reranker_model: str = Field(
+        default="ms-marco-MiniLM-L-12-v2",
+        alias="RERANKER_MODEL",
+    )
+    top_k: int = Field(default=5, ge=1, le=20, alias="TOP_K")
     raw_data_dir: Path = Path("data/raw")
     chroma_dir: Path = Path("data/chroma_db")
     chroma_collection: str = "rag_docs"
+    bm25_dir: Path = Field(default=Path("data/bm25_index"), alias="BM25_DIR")
+    flashrank_cache_dir: Path = Field(
+        default=Path("data/flashrank_cache"),
+        alias="FLASHRANK_CACHE_DIR",
+    )
     enable_tracing: bool = Field(default=True, alias="ENABLE_TRACING")
     phoenix_project_name: str = Field(default="ai-prod-rag", alias="PHOENIX_PROJECT_NAME")
     phoenix_collector_endpoint: str = Field(

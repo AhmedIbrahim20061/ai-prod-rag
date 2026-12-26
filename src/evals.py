@@ -67,6 +67,7 @@ class MetricSummary(BaseModel):
     source_hit_rate: float | None
     avg_faithfulness: float | None
     avg_answer_relevancy: float | None
+    avg_answerable_relevancy: float | None = None
     avg_contextual_recall: float | None
 
 
@@ -81,6 +82,12 @@ class EvalReport(BaseModel):
     top_k: int
     chunk_size: int
     chunk_overlap: int
+    chunker_strategy: str = "fixed"
+    retrieval_mode: str = "dense"
+    hybrid_candidate_k: int | None = None
+    rrf_k: int | None = None
+    enable_reranker: bool = False
+    reranker_model: str | None = None
     dataset_path: str
     aggregate: MetricSummary
     by_category: dict[str, MetricSummary]
@@ -111,6 +118,11 @@ def summarize_results(cases: list[CaseEvalResult]) -> MetricSummary:
     hit_values = [1.0 if c.source_hit else 0.0 for c in cases if c.source_hit is not None]
     faith_values = [c.faithfulness for c in cases if c.faithfulness is not None]
     rel_values = [c.answer_relevancy for c in cases if c.answer_relevancy is not None]
+    answerable_rel_values = [
+        c.answer_relevancy
+        for c in cases
+        if c.category != "unanswerable" and c.answer_relevancy is not None
+    ]
     recall_values = [c.contextual_recall for c in cases if c.contextual_recall is not None]
     latency_values = [c.latency_ms for c in cases]
 
@@ -120,6 +132,7 @@ def summarize_results(cases: list[CaseEvalResult]) -> MetricSummary:
         source_hit_rate=_mean_or_none(hit_values, digits=4),
         avg_faithfulness=_mean_or_none(faith_values, digits=4),
         avg_answer_relevancy=_mean_or_none(rel_values, digits=4),
+        avg_answerable_relevancy=_mean_or_none(answerable_rel_values, digits=4),
         avg_contextual_recall=_mean_or_none(recall_values, digits=4),
     )
 
@@ -358,8 +371,24 @@ def run_evaluation(
         embedding_model=settings.embedding_model,
         judge_model=resolved_judge_model,
         top_k=settings.top_k,
-        chunk_size=settings.chunk_size,
-        chunk_overlap=settings.chunk_overlap,
+        chunk_size=(
+            settings.markdown_chunk_size
+            if settings.chunker_strategy == "markdown"
+            else settings.chunk_size
+        ),
+        chunk_overlap=(
+            settings.markdown_chunk_overlap
+            if settings.chunker_strategy == "markdown"
+            else settings.chunk_overlap
+        ),
+        chunker_strategy=settings.chunker_strategy,
+        retrieval_mode=settings.retrieval_mode,
+        hybrid_candidate_k=(
+            settings.hybrid_candidate_k if settings.retrieval_mode == "hybrid" else None
+        ),
+        rrf_k=settings.rrf_k if settings.retrieval_mode == "hybrid" else None,
+        enable_reranker=settings.enable_reranker,
+        reranker_model=settings.reranker_model if settings.enable_reranker else None,
         dataset_path=dataset_path.as_posix(),
         aggregate=summarize_results(results),
         by_category=summarize_by_category(results),
@@ -373,9 +402,80 @@ def run_evaluation(
     return report
 
 
+def _fmt_delta(before: float | None, after: float | None, *, is_ms: bool = False) -> str:
+    if before is None or after is None:
+        return "n/a"
+    diff = after - before
+    if is_ms:
+        return f"{diff:+.1f}ms"
+    return f"{diff:+.4f}"
+
+
+def _fmt_metric(val: float | None, *, is_ms: bool = False) -> str:
+    if val is None:
+        return "n/a"
+    return f"{val:.1f}ms" if is_ms else f"{val:.4f}"
+
+
+def format_comparison_markdown(before: EvalReport, after: EvalReport) -> str:
+    """Format a Markdown before-vs-after diff table across categories and overall."""
+    # Recompute summaries from raw cases so legacy JSON reports get avg_answerable_relevancy.
+    before_by_cat = summarize_by_category(before.cases)
+    after_by_cat = summarize_by_category(after.cases)
+    before_agg = summarize_results(before.cases)
+    after_agg = summarize_results(after.cases)
+
+    lines: list[str] = [
+        f"### Benchmark Comparison: `{before.label}` vs `{after.label}`",
+        "",
+        f"- **Before (`{before.label}`):** chunker=`{before.chunker_strategy}` ({before.chunk_size}/{before.chunk_overlap}), retrieval=`{before.retrieval_mode}`, reranker=`{before.reranker_model if before.enable_reranker else 'off'}`, `top_k={before.top_k}`, judge=`{before.judge_model}`",
+        f"- **After (`{after.label}`):** chunker=`{after.chunker_strategy}` ({after.chunk_size}/{after.chunk_overlap}), retrieval=`{after.retrieval_mode}`, reranker=`{after.reranker_model if after.enable_reranker else 'off'}`, `top_k={after.top_k}`, judge=`{after.judge_model}`",
+        "",
+        f"| Scope | Metric | `{before.label}` | `{after.label}` | Delta |",
+        "| :--- | :--- | :---: | :---: | :---: |",
+    ]
+
+    scopes: list[tuple[str, MetricSummary, MetricSummary]] = []
+    for cat in ("factual", "multi_detail", "unanswerable"):
+        if cat in before_by_cat and cat in after_by_cat:
+            scopes.append((cat, before_by_cat[cat], after_by_cat[cat]))
+    scopes.append(("overall", before_agg, after_agg))
+
+    for scope_name, b_sum, a_sum in scopes:
+        metric_rows = [
+            ("SourceHit", b_sum.source_hit_rate, a_sum.source_hit_rate, False),
+            ("ContextualRecall", b_sum.avg_contextual_recall, a_sum.avg_contextual_recall, False),
+            ("Faithfulness", b_sum.avg_faithfulness, a_sum.avg_faithfulness, False),
+            ("AnswerRelevancy (raw)", b_sum.avg_answer_relevancy, a_sum.avg_answer_relevancy, False),
+        ]
+        if scope_name == "overall":
+            metric_rows.append(
+                (
+                    "AnswerableRelevancy",
+                    b_sum.avg_answerable_relevancy,
+                    a_sum.avg_answerable_relevancy,
+                    False,
+                )
+            )
+        metric_rows.append(("AvgLatency", b_sum.avg_latency_ms, a_sum.avg_latency_ms, True))
+
+        for metric_name, b_val, a_val, is_ms in metric_rows:
+            lines.append(
+                f"| `{scope_name}` | {metric_name} | {_fmt_metric(b_val, is_ms=is_ms)} | "
+                f"{_fmt_metric(a_val, is_ms=is_ms)} | {_fmt_delta(b_val, a_val, is_ms=is_ms)} |"
+            )
+
+    return "\n".join(lines)
+
+
+def load_eval_report(path: Path) -> EvalReport:
+    """Load and validate a saved benchmark JSON report."""
+    return EvalReport.model_validate_json(path.read_text(encoding="utf-8"))
+
+
 def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for reusable evaluation benchmark runs."""
-    parser = argparse.ArgumentParser(description="Run DeepEval offline RAG evaluation benchmark.")
+    """Parse CLI arguments for reusable evaluation benchmark runs and comparisons."""
+    parser = argparse.ArgumentParser(description="Run or compare DeepEval offline RAG benchmarks.")
     parser.add_argument(
         "--label",
         default=DEFAULT_LABEL,
@@ -398,14 +498,27 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override EVAL_JUDGE_MODEL for this benchmark run.",
     )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        type=Path,
+        metavar=("BEFORE_JSON", "AFTER_JSON"),
+        default=None,
+        help="Compare two saved benchmark JSON reports and print a Markdown diff table.",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_evaluation(
-        label=args.label,
-        output_path=args.output,
-        dataset_path=args.dataset,
-        judge_model_name=args.judge_model,
-    )
+    if args.compare is not None:
+        before_report = load_eval_report(args.compare[0])
+        after_report = load_eval_report(args.compare[1])
+        print(format_comparison_markdown(before_report, after_report))
+    else:
+        run_evaluation(
+            label=args.label,
+            output_path=args.output,
+            dataset_path=args.dataset,
+            judge_model_name=args.judge_model,
+        )
