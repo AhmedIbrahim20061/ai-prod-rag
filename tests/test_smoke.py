@@ -204,7 +204,7 @@ def test_markdown_header_chunker_breadcrumbs_and_code_blocks() -> None:
         "    return True\n"
         "```\n\n"
         "### Expiration\n\n"
-        "Always expire access tokens quickly. " * 40
+        + ("Always expire access tokens quickly. " * 40)
     )
     chunker = MarkdownHeaderChunker(chunk_size=400, chunk_overlap=50)
     chunks = chunker.chunk(md_text, source="docs/auth.md")
@@ -282,9 +282,17 @@ def test_bm25_index_filters_zero_scores_and_clamps_k(tmp_path: Path) -> None:
 def test_v2_config_toggles() -> None:
     v2_settings = Settings(GEMINI_API_KEY="test-key")
     assert v2_settings.chunker_strategy == "markdown"
+    assert v2_settings.markdown_merge_siblings is True
     assert v2_settings.retrieval_mode == "hybrid"
     assert v2_settings.enable_reranker is True
-    assert isinstance(build_chunker(v2_settings), MarkdownHeaderChunker)
+    v2_chunker = build_chunker(v2_settings)
+    assert isinstance(v2_chunker, MarkdownHeaderChunker)
+    assert v2_chunker.merge_siblings is True
+
+    no_merge_settings = Settings(GEMINI_API_KEY="test-key", MARKDOWN_MERGE_SIBLINGS=False)
+    no_merge_chunker = build_chunker(no_merge_settings)
+    assert isinstance(no_merge_chunker, MarkdownHeaderChunker)
+    assert no_merge_chunker.merge_siblings is False
 
     v1_settings = Settings(
         GEMINI_API_KEY="test-key",
@@ -293,6 +301,54 @@ def test_v2_config_toggles() -> None:
         ENABLE_RERANKER=False,
     )
     assert isinstance(build_chunker(v1_settings), FixedSizeChunker)
+
+
+def test_markdown_chunker_coalesces_intro_and_multiple_siblings() -> None:
+    md_text = (
+        "# Security Guide\n\n"
+        "## Mitigations\n\n"
+        "Short intro paragraph.\n\n"
+        "### 1. Input Filtering\n\n"
+        "Apply semantic checks.\n\n"
+        "### 2. Code Guardrails\n\n"
+        "```python\n"
+        "# keep intact\n"
+        "allow = False\n"
+        "```\n\n"
+        "### 3. Least Privilege\n\n"
+        "Restrict tool tokens strictly.\n\n"
+        "### 4. Overflow Item\n\n"
+        + ("Long detail sentence about testing boundaries. " * 10)
+        + "\n\n## Separate Topic\n\nDistinct top-level section must never merge."
+    )
+
+    merged_chunker = MarkdownHeaderChunker(chunk_size=600, chunk_overlap=50, merge_siblings=True)
+    merged_chunks = merged_chunker.chunk(md_text, source="owasp.md")
+
+    # Intro + first 3 siblings coalesce into one chunk under parent breadcrumb.
+    assert merged_chunks[0].text.startswith("[owasp.md | Security Guide > Mitigations]")
+    assert "Short intro paragraph." in merged_chunks[0].text
+    assert "### 1. Input Filtering" in merged_chunks[0].text
+    assert "### 2. Code Guardrails" in merged_chunks[0].text
+    assert "```python\n# keep intact\nallow = False\n```" in merged_chunks[0].text
+    assert "### 3. Least Privilege" in merged_chunks[0].text
+    assert len(merged_chunks[0].text) <= 600
+
+    # Overflow sibling stays under the same parent section.
+    overflow_chunks = [c for c in merged_chunks if "4. Overflow Item" in c.text]
+    assert overflow_chunks
+    assert overflow_chunks[0].metadata["heading_path"] == "Security Guide > Mitigations > 4. Overflow Item"
+
+    # Distinct top-level ## section stays separate even though both are short.
+    assert merged_chunks[-1].metadata["heading_path"] == "Security Guide > Separate Topic"
+    assert "Separate Topic" not in overflow_chunks[0].text
+
+    # Disabling merge_siblings keeps every heading in its own chunk.
+    split_chunker = MarkdownHeaderChunker(chunk_size=600, chunk_overlap=50, merge_siblings=False)
+    split_chunks = split_chunker.chunk(md_text, source="owasp.md")
+    assert len(split_chunks) > len(merged_chunks)
+    assert split_chunks[0].metadata["heading_path"] == "Security Guide > Mitigations"
+    assert "### 1. Input Filtering" not in split_chunks[0].text
 
 
 def test_format_comparison_markdown_and_answerable_relevancy() -> None:

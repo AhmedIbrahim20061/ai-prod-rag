@@ -76,19 +76,25 @@ class FixedSizeChunker:
 class MarkdownHeaderChunker:
     """Structure-aware chunker splitting Markdown by headings while keeping code blocks intact."""
 
-    def __init__(self, chunk_size: int = 1200, chunk_overlap: int = 150) -> None:
+    def __init__(
+        self,
+        chunk_size: int = 1200,
+        chunk_overlap: int = 150,
+        merge_siblings: bool = True,
+    ) -> None:
         if chunk_size <= 0:
             raise ValueError("chunk_size must be greater than 0")
         if chunk_overlap < 0 or chunk_overlap >= chunk_size:
             raise ValueError("chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size")
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        self.merge_siblings = merge_siblings
         self._fallback = FixedSizeChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
-    def _split_into_sections(self, text: str) -> list[tuple[list[str], str]]:
-        """Parse Markdown into `(heading_titles, section_body)` pairs outside code fences."""
+    def _split_into_sections(self, text: str) -> list[tuple[list[tuple[int, str]], str]]:
+        """Parse Markdown into `(heading_stack, section_body)` pairs outside code fences."""
         heading_stack: list[tuple[int, str]] = []
-        sections: list[tuple[list[str], str]] = []
+        sections: list[tuple[list[tuple[int, str]], str]] = []
         current_lines: list[str] = []
         in_fence = False
         fence_char = ""
@@ -97,8 +103,7 @@ class MarkdownHeaderChunker:
         def flush() -> None:
             body = "\n".join(current_lines).strip()
             if body:
-                titles = [title for _, title in heading_stack]
-                sections.append((titles, body))
+                sections.append((list(heading_stack), body))
             current_lines.clear()
 
         for line in text.splitlines():
@@ -130,6 +135,82 @@ class MarkdownHeaderChunker:
 
         flush()
         return sections
+
+    def _format_breadcrumb(self, normalized_source: str, stack: list[tuple[int, str]]) -> str:
+        titles = [title for _, title in stack]
+        heading_path = " > ".join(titles)
+        return (
+            f"[{normalized_source} | {heading_path}]\n"
+            if heading_path
+            else f"[{normalized_source}]\n"
+        )
+
+    def _coalesce_sections(
+        self,
+        sections: list[tuple[list[tuple[int, str]], str]],
+        normalized_source: str,
+    ) -> list[tuple[list[tuple[int, str]], str]]:
+        """Merge consecutive small child/sibling sections under one parent within `chunk_size`.
+
+        - A depth >= 2 parent intro may absorb its immediate child (depth = parent + 1).
+          Once merged, `active_parent_key` remains `parent.stack` so subsequent siblings
+          continue coalescing into that same chunk until hitting `chunk_size`.
+        - Consecutive depth >= 3 siblings sharing the same immediate parent path merge
+          under that parent breadcrumb, preserving original child headings in the body.
+        - Distinct top-level topics (depth <= 2 siblings) never merge together.
+        """
+        if not sections:
+            return []
+
+        merged: list[tuple[list[tuple[int, str]], str]] = []
+        active_stack, active_body = sections[0]
+        active_is_merged = False
+        active_parent_key: list[tuple[int, str]] | None = (
+            active_stack[:-1] if len(active_stack) >= 3 else None
+        )
+
+        def render_child(stack: list[tuple[int, str]], body: str) -> str:
+            level, title = stack[-1]
+            return f"{'#' * level} {title}\n\n{body}"
+
+        for curr_stack, curr_body in sections[1:]:
+            is_child_of_intro = (
+                not active_is_merged
+                and len(active_stack) >= 2
+                and len(curr_stack) == len(active_stack) + 1
+                and curr_stack[:-1] == active_stack
+            )
+            is_sibling_in_group = (
+                len(curr_stack) >= 3
+                and active_parent_key is not None
+                and curr_stack[:-1] == active_parent_key
+            )
+
+            can_merge = is_child_of_intro or is_sibling_in_group
+            if can_merge:
+                target_stack = active_stack if is_child_of_intro else active_parent_key  # type: ignore[assignment]
+                if active_is_merged or is_child_of_intro:
+                    base_body = active_body
+                else:
+                    base_body = render_child(active_stack, active_body)
+                candidate_body = f"{base_body}\n\n{render_child(curr_stack, curr_body)}"
+                breadcrumb = self._format_breadcrumb(normalized_source, target_stack)
+
+                if len(breadcrumb) + len(candidate_body) <= self.chunk_size:
+                    active_stack = target_stack
+                    active_body = candidate_body
+                    active_parent_key = target_stack
+                    active_is_merged = True
+                    continue
+
+            merged.append((active_stack, active_body))
+            active_stack = curr_stack
+            active_body = curr_body
+            active_is_merged = False
+            active_parent_key = curr_stack[:-1] if len(curr_stack) >= 3 else None
+
+        merged.append((active_stack, active_body))
+        return merged
 
     def _split_into_blocks(self, body: str) -> list[str]:
         """Split a section body into paragraphs while keeping fenced code blocks atomic."""
@@ -258,15 +339,14 @@ class MarkdownHeaderChunker:
         if not sections:
             return self._fallback.chunk(text, normalized_source)
 
+        if self.merge_siblings:
+            sections = self._coalesce_sections(sections, normalized_source)
+
         chunks: list[DocumentChunk] = []
         idx = 0
-        for titles, body in sections:
-            heading_path = " > ".join(titles)
-            breadcrumb = (
-                f"[{normalized_source} | {heading_path}]\n"
-                if heading_path
-                else f"[{normalized_source}]\n"
-            )
+        for stack, body in sections:
+            heading_path = " > ".join(title for _, title in stack)
+            breadcrumb = self._format_breadcrumb(normalized_source, stack)
             body_budget = max(120, self.chunk_size - len(breadcrumb))
             blocks = self._split_into_blocks(body)
             bodies = self._pack_blocks(blocks, body_budget)
@@ -296,6 +376,7 @@ def build_chunker(settings: Settings) -> Chunker:
         return MarkdownHeaderChunker(
             chunk_size=settings.markdown_chunk_size,
             chunk_overlap=settings.markdown_chunk_overlap,
+            merge_siblings=settings.markdown_merge_siblings,
         )
     return FixedSizeChunker(
         chunk_size=settings.chunk_size,

@@ -83,6 +83,7 @@ class EvalReport(BaseModel):
     chunk_size: int
     chunk_overlap: int
     chunker_strategy: str = "fixed"
+    markdown_merge_siblings: bool = False
     retrieval_mode: str = "dense"
     hybrid_candidate_k: int | None = None
     rrf_k: int | None = None
@@ -382,6 +383,9 @@ def run_evaluation(
             else settings.chunk_overlap
         ),
         chunker_strategy=settings.chunker_strategy,
+        markdown_merge_siblings=(
+            settings.markdown_merge_siblings if settings.chunker_strategy == "markdown" else False
+        ),
         retrieval_mode=settings.retrieval_mode,
         hybrid_candidate_k=(
             settings.hybrid_candidate_k if settings.retrieval_mode == "hybrid" else None
@@ -417,6 +421,18 @@ def _fmt_metric(val: float | None, *, is_ms: bool = False) -> str:
     return f"{val:.1f}ms" if is_ms else f"{val:.4f}"
 
 
+def _fmt_report_config(report: EvalReport) -> str:
+    chunker_desc = f"`{report.chunker_strategy}` ({report.chunk_size}/{report.chunk_overlap}"
+    if report.chunker_strategy == "markdown":
+        chunker_desc += f", merge_siblings={report.markdown_merge_siblings}"
+    chunker_desc += ")"
+    reranker_desc = report.reranker_model if report.enable_reranker else "off"
+    return (
+        f"chunker={chunker_desc}, retrieval=`{report.retrieval_mode}`, "
+        f"reranker=`{reranker_desc}`, `top_k={report.top_k}`, judge=`{report.judge_model}`"
+    )
+
+
 def format_comparison_markdown(before: EvalReport, after: EvalReport) -> str:
     """Format a Markdown before-vs-after diff table across categories and overall."""
     # Recompute summaries from raw cases so legacy JSON reports get avg_answerable_relevancy.
@@ -428,8 +444,8 @@ def format_comparison_markdown(before: EvalReport, after: EvalReport) -> str:
     lines: list[str] = [
         f"### Benchmark Comparison: `{before.label}` vs `{after.label}`",
         "",
-        f"- **Before (`{before.label}`):** chunker=`{before.chunker_strategy}` ({before.chunk_size}/{before.chunk_overlap}), retrieval=`{before.retrieval_mode}`, reranker=`{before.reranker_model if before.enable_reranker else 'off'}`, `top_k={before.top_k}`, judge=`{before.judge_model}`",
-        f"- **After (`{after.label}`):** chunker=`{after.chunker_strategy}` ({after.chunk_size}/{after.chunk_overlap}), retrieval=`{after.retrieval_mode}`, reranker=`{after.reranker_model if after.enable_reranker else 'off'}`, `top_k={after.top_k}`, judge=`{after.judge_model}`",
+        f"- **Before (`{before.label}`):** {_fmt_report_config(before)}",
+        f"- **After (`{after.label}`):** {_fmt_report_config(after)}",
         "",
         f"| Scope | Metric | `{before.label}` | `{after.label}` | Delta |",
         "| :--- | :--- | :---: | :---: | :---: |",

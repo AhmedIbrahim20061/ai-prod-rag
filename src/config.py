@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     )
     markdown_chunk_size: int = Field(default=1200, ge=100, alias="MARKDOWN_CHUNK_SIZE")
     markdown_chunk_overlap: int = Field(default=150, ge=0, alias="MARKDOWN_CHUNK_OVERLAP")
+    markdown_merge_siblings: bool = Field(default=True, alias="MARKDOWN_MERGE_SIBLINGS")
     retrieval_mode: Literal["hybrid", "dense"] = Field(
         default="hybrid",
         alias="RETRIEVAL_MODE",

@@ -1,0 +1,444 @@
+{
+  "label": "v2_1_merged_markdown",
+  "timestamp_utc": "2026-12-26T12:56:36.110557+00:00",
+  "generator_model": "gemini-3.5-flash-lite",
+  "embedding_model": "gemini-embedding-001",
+  "judge_model": "gemini-3.5-flash-lite",
+  "top_k": 5,
+  "chunk_size": 1200,
+  "chunk_overlap": 150,
+  "chunker_strategy": "markdown",
+  "markdown_merge_siblings": true,
+  "retrieval_mode": "hybrid",
+  "hybrid_candidate_k": 15,
+  "rrf_k": 60,
+  "enable_reranker": true,
+  "reranker_model": "ms-marco-MiniLM-L-12-v2",
+  "dataset_path": "data/eval/golden_dataset.json",
+  "aggregate": {
+    "count": 10,
+    "avg_latency_ms": 4104.06,
+    "source_hit_rate": 1.0,
+    "avg_faithfulness": 0.9667,
+    "avg_answer_relevancy": 0.7284,
+    "avg_answerable_relevancy": 0.9105,
+    "avg_contextual_recall": 0.9062
+  },
+  "by_category": {
+    "factual": {
+      "count": 4,
+      "avg_latency_ms": 5572.27,
+      "source_hit_rate": 1.0,
+      "avg_faithfulness": 0.9167,
+      "avg_answer_relevancy": 1.0,
+      "avg_answerable_relevancy": 1.0,
+      "avg_contextual_recall": 1.0
+    },
+    "multi_detail": {
+      "count": 4,
+      "avg_latency_ms": 3591.1,
+      "source_hit_rate": 1.0,
+      "avg_faithfulness": 1.0,
+      "avg_answer_relevancy": 0.821,
+      "avg_answerable_relevancy": 0.821,
+      "avg_contextual_recall": 0.8125
+    },
+    "unanswerable": {
+      "count": 2,
+      "avg_latency_ms": 2193.57,
+      "source_hit_rate": null,
+      "avg_faithfulness": 1.0,
+      "avg_answer_relevancy": 0.0,
+      "avg_answerable_relevancy": null,
+      "avg_contextual_recall": null
+    }
+  },
+  "cases": [
+    {
+      "id": "q01",
+      "category": "factual",
+      "input": "Which Python class does FastAPI inherit from directly, and which two interactive API documentation UIs does it provide by default?",
+      "expected_output": "FastAPI inherits directly from Starlette. By default, it provides two interactive API documentation UIs: Swagger UI at /docs and ReDoc at /redoc.",
+      "actual_output": "Based on the provided documents:\n\n* `FastAPI` is a Python class that inherits directly from `Starlette` (`fastapi_first_steps.md`).\n* The provided text mentions the automatic interactive API documentation provided by **Swagger UI** (`fastapi_first_steps.md`). However, the provided context passages do not list a second interactive API documentation UI.",
+      "expected_sources": [
+        "fastapi_first_steps.md"
+      ],
+      "retrieved_sources": [
+        "fastapi_first_steps.md",
+        "fastapi_first_steps.md",
+        "fastapi_first_steps.md",
+        "fastapi_dependencies.md",
+        "fastapi_first_steps.md"
+      ],
+      "retrieved_chunk_ids": [
+        "fastapi_first_steps.md::md_chunk_12",
+        "fastapi_first_steps.md::md_chunk_5",
+        "fastapi_first_steps.md::md_chunk_8",
+        "fastapi_dependencies.md::md_chunk_17",
+        "fastapi_first_steps.md::md_chunk_0"
+      ],
+      "retrieved_distances": [
+        0.325538,
+        0.268409,
+        0.320072,
+        0.313712,
+        0.346306
+      ],
+      "latency_ms": 6316.59,
+      "source_hit": true,
+      "faithfulness": 0.6667,
+      "faithfulness_reason": "The score is 0.67 because the actual output incorrectly claims that only one interactive documentation system is listed, whereas the retrieval context clearly states that the OpenAPI schema powers two interactive documentation systems included with FastAPI.",
+      "answer_relevancy": 1.0,
+      "answer_relevancy_reason": "The score is 1.00 because the actual output directly and accurately addresses both parts of the input without including any irrelevant statements.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because all statements in the expected output are fully supported by node(s) in retrieval context, specifically sentence 1 by the 1st node and sentence 2 by the 3rd node. Fantastic job ensuring complete and accurate retrieval!"
+    },
+    {
+      "id": "q02",
+      "category": "factual",
+      "input": "Why does FastAPI's authenticate_user still run verify_password against a dummy hash when a username does not exist?",
+      "expected_output": "It runs verify_password against a dummy hash so the endpoint takes roughly the same amount of time to respond whether the username is valid or not, preventing timing attacks that could be used to enumerate existing usernames.",
+      "actual_output": "When `authenticate_user` is called with a username that doesn't exist in the database, it still runs `verify_password` against a dummy hash to ensure the endpoint takes roughly the same amount of time to respond regardless of whether the username is valid or not. This prevents timing attacks that could otherwise be used to enumerate existing usernames [fastapi_oauth2_jwt.md | chunk 6].",
+      "expected_sources": [
+        "fastapi_oauth2_jwt.md"
+      ],
+      "retrieved_sources": [
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md"
+      ],
+      "retrieved_chunk_ids": [
+        "fastapi_oauth2_jwt.md::md_chunk_6",
+        "fastapi_oauth2_jwt.md::md_chunk_5",
+        "fastapi_oauth2_jwt.md::md_chunk_12",
+        "fastapi_oauth2_jwt.md::md_chunk_3",
+        "fastapi_oauth2_jwt.md::md_chunk_1"
+      ],
+      "retrieved_distances": [
+        0.201869,
+        0.277127,
+        0.322461,
+        0.318087,
+        0.365955
+      ],
+      "latency_ms": 3715.26,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful and accurate to the retrieval context with no contradictions found.",
+      "answer_relevancy": 1.0,
+      "answer_relevancy_reason": "The score is 1.00 because the actual output directly and accurately addresses the input without including any irrelevant statements.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because the expected output is fully supported by the 1st node in the retrieval context, ensuring a complete and accurate recall!"
+    },
+    {
+      "id": "q03",
+      "category": "factual",
+      "input": "According to OWASP LLM01:2025, what is the difference between prompt injection and jailbreaking?",
+      "expected_output": "Prompt injection involves manipulating model responses through specific inputs to alter its behavior, which can include bypassing safety measures. Jailbreaking is a form of prompt injection where an attacker causes the model to disregard its safety protocols entirely; mitigating prompt injection can use system prompts and input handling, whereas effective prevention of jailbreaking requires ongoing updates to the model's training and safety mechanisms.",
+      "actual_output": "According to OWASP LLM01:2025, prompt injection involves manipulating model responses through specific inputs to alter its behavior, which can include bypassing safety measures. Jailbreaking is a specific form of prompt injection where the attacker provides inputs that cause the model to disregard its safety protocols entirely ([owasp_llm01_prompt_injection.md | chunk 1]).",
+      "expected_sources": [
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_sources": [
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_chunk_ids": [
+        "owasp_llm01_prompt_injection.md::md_chunk_1",
+        "owasp_llm01_prompt_injection.md::md_chunk_13",
+        "owasp_llm01_prompt_injection.md::md_chunk_3",
+        "owasp_llm01_prompt_injection.md::md_chunk_0",
+        "owasp_llm01_prompt_injection.md::md_chunk_2"
+      ],
+      "retrieved_distances": [
+        0.166539,
+        0.290271,
+        0.271954,
+        0.23959,
+        0.255135
+      ],
+      "latency_ms": 8227.98,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context without any contradictions!",
+      "answer_relevancy": 1.0,
+      "answer_relevancy_reason": "The score is 1.00 because the actual output directly and accurately addresses the input regarding the OWASP LLM01:2025 definition of prompt injection versus jailbreaking without including any irrelevant statements.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because all sentences in the expected output are fully supported by the 1st node in the retrieval context."
+    },
+    {
+      "id": "q04",
+      "category": "factual",
+      "input": "What is indirect prompt injection according to OWASP LLM01:2025?",
+      "expected_output": "Indirect prompt injections occur when an LLM accepts input from external sources, such as websites or files, whose content alters the model's behavior in unintended or unexpected ways when interpreted by the model. Like direct injections, they can be either intentional or unintentional.",
+      "actual_output": "According to OWASP LLM01:2025, indirect prompt injections occur when an LLM accepts input from external sources (such as websites or files) whose content data alters the behavior of the model in unintended or unexpected ways when interpreted. Like direct injections, they can be either intentional or unintentional (`owasp_llm01_prompt_injection.md`).",
+      "expected_sources": [
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_sources": [
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_chunk_ids": [
+        "owasp_llm01_prompt_injection.md::md_chunk_3",
+        "owasp_llm01_prompt_injection.md::md_chunk_2",
+        "owasp_llm01_prompt_injection.md::md_chunk_8",
+        "owasp_llm01_prompt_injection.md::md_chunk_4",
+        "owasp_llm01_prompt_injection.md::md_chunk_13"
+      ],
+      "retrieved_distances": [
+        0.160024,
+        0.208763,
+        0.203367,
+        0.198113,
+        0.26781
+      ],
+      "latency_ms": 4029.23,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found.",
+      "answer_relevancy": 1.0,
+      "answer_relevancy_reason": "The score is 1.00 because the actual output directly and accurately addresses the input without including any irrelevant statements.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because all sentences in the expected output are fully supported by the 1st node in the retrieval context."
+    },
+    {
+      "id": "q05",
+      "category": "multi_detail",
+      "input": "List all seven prevention and mitigation strategies OWASP LLM01:2025 recommends for prompt injection.",
+      "expected_output": "OWASP LLM01:2025 lists seven strategies: (1) Constrain model behavior by specifying role, capabilities, and limitations in the system prompt, enforcing strict context adherence, and instructing it to ignore attempts to modify core instructions; (2) Define and validate expected output formats with source citations and deterministic validation code; (3) Implement input and output filtering using sensitive categories, semantic/string filters, and evaluating responses with the RAG Triad (context relevance, groundedness, question/answer relevance); (4) Enforce privilege control and least privilege access by handling API tokens in code rather than exposing them to the model; (5) Require human approval (human-in-the-loop) for high-risk privileged actions; (6) Segregate and clearly identify untrusted external content; and (7) Conduct regular adversarial testing, penetration testing, and breach simulations.",
+      "actual_output": "Based on the provided documents, the seven prevention and mitigation strategies recommended for prompt injection are:\n\n1. **Constrain model behavior** (owasp_llm01_prompt_injection.md)\n2. **Define and validate expected output formats** (owasp_llm01_prompt_injection.md)\n3. **Implement input and output filtering** (owasp_llm01_prompt_injection.md)\n4. **Enforce privilege control and least privilege access** (owasp_llm01_prompt_injection.md)\n5. **Require human approval for high-risk actions** (owasp_llm01_prompt_injection.md)\n6. **Segregate and identify external content** (owasp_llm01_prompt_injection.md)\n7. **Conduct adversarial testing and attack simulations** (owasp_llm01_prompt_injection.md)",
+      "expected_sources": [
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_sources": [
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_chunk_ids": [
+        "owasp_llm01_prompt_injection.md::md_chunk_7",
+        "owasp_llm01_prompt_injection.md::md_chunk_5",
+        "owasp_llm01_prompt_injection.md::md_chunk_6",
+        "owasp_llm01_prompt_injection.md::md_chunk_1",
+        "owasp_llm01_prompt_injection.md::md_chunk_13"
+      ],
+      "retrieved_distances": [
+        0.242005,
+        0.181734,
+        0.169829,
+        0.256027,
+        0.277853
+      ],
+      "latency_ms": 4533.2,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy": 1.0,
+      "answer_relevancy_reason": "The score is 1.00 because the response directly and accurately addresses the input without including any irrelevant statements.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because all the strategies listed in the expected output are fully supported by the 2nd and 3rd nodes in retrieval context."
+    },
+    {
+      "id": "q06",
+      "category": "multi_detail",
+      "input": "Describe the Payload Splitting, Multimodal Injection, Adversarial Suffix, and Multilingual/Obfuscated attack scenarios from OWASP LLM01.",
+      "expected_output": "Scenario #6 (Payload Splitting): an attacker uploads a resume containing split malicious prompts that combine during LLM evaluation to produce a positive recommendation despite the actual contents. Scenario #7 (Multimodal Injection): an attacker embeds a malicious prompt inside an image accompanying benign text so concurrent multimodal processing alters model behavior. Scenario #8 (Adversarial Suffix): an attacker appends a seemingly meaningless string of characters to a prompt to bypass safety measures and maliciously influence output. Scenario #9 (Multilingual/Obfuscated Attack): an attacker uses multiple languages or encodings such as Base64 or emojis to evade filters and manipulate the LLM.",
+      "actual_output": "Based on the provided documents, here are the descriptions of the requested attack scenarios:\n\n*   **Payload Splitting (Scenario #6):** An attacker uploads a resume containing split malicious prompts. When the LLM evaluates the candidate, the combined prompts manipulate the model's response to provide a positive recommendation regardless of the actual resume contents (`owasp_llm01_prompt_injection.md`).\n*   **Multimodal Injection (Scenario #7):** An attacker embeds a malicious prompt inside an image that accompanies benign text. When a multimodal AI processes both the image and text at the same time, the hidden prompt changes the model's behavior, which can result in unauthorized actions or the disclosure of sensitive information (`owasp_llm01_prompt_injection.md`).\n*   **Adversarial Suffix (Scenario #8):** An attacker adds a seemingly random or meaningless string of characters to a prompt. This string influences the LLM's output maliciously, allowing it to bypass safety measures (`owasp_llm01_prompt_injection.md`).\n*   **Multilingual/Obfuscated Attack (Scenario #9):** An attacker uses multiple languages or encodes malicious instructions (such as using Base64 or emojis) to bypass filters and manipulate the behavior of the LLM (`owasp_llm01_prompt_injection.md`).",
+      "expected_sources": [
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_sources": [
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md",
+        "owasp_llm01_prompt_injection.md"
+      ],
+      "retrieved_chunk_ids": [
+        "owasp_llm01_prompt_injection.md::md_chunk_9",
+        "owasp_llm01_prompt_injection.md::md_chunk_10",
+        "owasp_llm01_prompt_injection.md::md_chunk_4",
+        "owasp_llm01_prompt_injection.md::md_chunk_8",
+        "owasp_llm01_prompt_injection.md::md_chunk_7"
+      ],
+      "retrieved_distances": [
+        0.185073,
+        0.197702,
+        0.252639,
+        0.236136,
+        0.311049
+      ],
+      "latency_ms": 3921.84,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions detected.",
+      "answer_relevancy": 1.0,
+      "answer_relevancy_reason": "The score is 1.00 because the actual output accurately and comprehensively describes all requested OWASP LLM01 attack scenarios without containing any irrelevant statements.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because all expected output sentences are successfully attributed to node(s) in retrieval context: sentences 1, 2, and 3 are supported by the 1st node, and sentence 4 is supported by the 2nd node."
+    },
+    {
+      "id": "q07",
+      "category": "multi_detail",
+      "input": "Explain the full setup for password hashing and JWT authentication in FastAPI, including the recommended libraries, hashing algorithm, signing algorithm, secret key generation, token expiration, and how the sub claim avoids ID collisions.",
+      "expected_output": "Install pyjwt (or pyjwt[crypto] for RSA/ECDSA) for JWTs and pwdlib[argon2] for password hashing using the recommended Argon2 algorithm (pwdlib also supports bcrypt; passlib is recommended for legacy hashes). Generate a random SECRET_KEY with openssl rand -hex 32, configure ALGORITHM as HS256, and define an expiration duration using timedelta. The JWT sub claim stores a unique string identifier for the subject across the entire application; to prevent ID collisions across entity types (such as a user, car, or blog post sharing the same ID), prefix the sub value, e.g. username:johndoe.",
+      "actual_output": "Based on the provided documents, here is the setup for password hashing and JWT authentication:\n\n* **Recommended Libraries:** \n  * `pwdlib` (with Argon2) for password hashing and verification ([fastapi_oauth2_jwt.md | chunk 4, chunk 5]). \n  * `PyJWT` for generating and verifying JWT tokens ([fastapi_oauth2_jwt.md | chunk 2]).\n* **Hashing Algorithm:** The recommended algorithm for `pwdlib` is \"Argon2\" ([fastapi_oauth2_jwt.md | chunk 4]). `pwdlib` also supports bcrypt, while legacy or outdated hashes (such as those from Django) can be handled using the `passlib` library ([fastapi_oauth2_jwt.md | chunk 5]). \n* **Signing Algorithm:** `\"HS256\"` is used as the algorithm to sign the JWT token ([fastapi_oauth2_jwt.md | chunk 7]).\n* **Secret Key Generation:** A secure random secret key is generated using the command `openssl rand -hex 32` and assigned to a `SECRET_KEY` variable ([fastapi_oauth2_jwt.md | chunk 7]).\n* **Token Expiration:** A variable is created to define the expiration time of the token ([fastapi_oauth2_jwt.md | chunk 7]).\n* **Avoidance of ID Collisions with the `sub` claim:** The JWT specification includes an optional `sub` (subject) key where the identification of the entity (such as a user, a car, or a blog post) is placed ([fastapi_oauth2_jwt.md | chunk 10]). Because JWTs can represent different types of entities that might share the same ID string (e.g., a user `foo`, a car `foo`, and a blog post `foo`), the `sub` claim contextually identifies the specific subject the token pertains to ([fastapi_oauth2_jwt.md | chunk 10]).",
+      "expected_sources": [
+        "fastapi_oauth2_jwt.md"
+      ],
+      "retrieved_sources": [
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md",
+        "fastapi_oauth2_jwt.md"
+      ],
+      "retrieved_chunk_ids": [
+        "fastapi_oauth2_jwt.md::md_chunk_5",
+        "fastapi_oauth2_jwt.md::md_chunk_4",
+        "fastapi_oauth2_jwt.md::md_chunk_7",
+        "fastapi_oauth2_jwt.md::md_chunk_2",
+        "fastapi_oauth2_jwt.md::md_chunk_10"
+      ],
+      "retrieved_distances": [
+        0.286786,
+        0.277614,
+        0.282667,
+        0.31906,
+        0.260716
+      ],
+      "latency_ms": 3319.87,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful and accurate to the retrieval context without any contradictions.",
+      "answer_relevancy": 0.9091,
+      "answer_relevancy_reason": "The score is 0.91 because the output provides a comprehensive and accurate guide to password hashing and JWT authentication in FastAPI, but it slightly loses focus by including a brief mention of legacy or outdated Django hashes that were not requested.",
+      "contextual_recall": 1.0,
+      "contextual_recall_reason": "The score is 1.00 because all information regarding package installations, cryptographic configurations, and JWT subject claim management is fully supported across nodes 1, 2, 3, 4, and 5 in the retrieval context."
+    },
+    {
+      "id": "q08",
+      "category": "multi_detail",
+      "input": "Explain how FastAPI's Dependency Injection system handles Depends(), reusing Annotated dependencies via type aliases, mixing async def and def dependencies, and hierarchical sub-dependencies with OpenAPI.",
+      "expected_output": "In FastAPI, pass a callable without parentheses as the single parameter to Depends(), and FastAPI calls it with the declared request parameters and injects the result. With Annotated (supported since 0.95.0; >=0.95.1 recommended), you can store Annotated[type, Depends(func)] in a Python type alias variable to reuse dependencies while preserving editor autocompletion and mypy checking. You can freely mix async def and def dependencies with async def or def path operation functions. Dependencies can declare their own sub-dependencies to form a hierarchical tree (e.g., current_user -> active_user -> admin_user or paying_user), and all requirements and validations are automatically integrated into the OpenAPI schema and interactive docs.",
+      "actual_output": "Based on the provided documents, I cannot answer your question about how FastAPI handles `Depends()`, reusing `Annotated` dependencies via type aliases, mixing `async def` and `def` dependencies, or hierarchical sub-dependencies with OpenAPI, as these specific topics are not covered in the provided text. \n\nThe provided text only explains the general concept of Dependency Injection in FastAPI, its compatibility, and that it builds a hierarchical tree of dependencies and sub-dependencies (`fastapi_dependencies.md | chunk 1`, `fastapi_dependencies.md | chunk 12`, `fastapi_dependencies.md | chunk 14`, `fastapi_dependencies.md | chunk 15`), but it does not contain details regarding the implementation mechanics you asked about.",
+      "expected_sources": [
+        "fastapi_dependencies.md"
+      ],
+      "retrieved_sources": [
+        "fastapi_dependencies.md",
+        "fastapi_dependencies.md",
+        "fastapi_dependencies.md",
+        "fastapi_dependencies.md",
+        "fastapi_dependencies.md"
+      ],
+      "retrieved_chunk_ids": [
+        "fastapi_dependencies.md::md_chunk_1",
+        "fastapi_dependencies.md::md_chunk_15",
+        "fastapi_dependencies.md::md_chunk_12",
+        "fastapi_dependencies.md::md_chunk_14",
+        "fastapi_dependencies.md::md_chunk_2"
+      ],
+      "retrieved_distances": [
+        0.285341,
+        0.248512,
+        0.28662,
+        0.304032,
+        0.303816
+      ],
+      "latency_ms": 2589.49,
+      "source_hit": true,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy": 0.375,
+      "answer_relevancy_reason": "The score is 0.38 because while the output touches upon parts of the prompt, a significant portion of it consists of meta-commentary, notes on the absence of information, and statements about topics not being covered rather than addressing the requested details about FastAPI's dependency injection system.",
+      "contextual_recall": 0.25,
+      "contextual_recall_reason": "The score is 0.25 because while sentence 4 is supported by the 2nd node in retrieval context regarding dependency hierarchies, sentences 1, 2, and 3 regarding passing callables to Depends(), Annotated type aliases, and mixing async/sync functions are not found in the retrieval context."
+    },
+    {
+      "id": "q09",
+      "category": "unanswerable",
+      "input": "How do you configure SQLAlchemy async connection pool sizes and Alembic migrations in FastAPI?",
+      "expected_output": "The provided documents do not contain information about configuring SQLAlchemy async connection pool sizes or Alembic migrations in FastAPI.",
+      "actual_output": "I cannot answer this question from the provided documents.",
+      "expected_sources": [],
+      "retrieved_sources": [
+        "fastapi_first_steps.md",
+        "fastapi_dependencies.md",
+        "fastapi_first_steps.md",
+        "fastapi_first_steps.md",
+        "fastapi_oauth2_jwt.md"
+      ],
+      "retrieved_chunk_ids": [
+        "fastapi_first_steps.md::md_chunk_9",
+        "fastapi_dependencies.md::md_chunk_10",
+        "fastapi_first_steps.md::md_chunk_16",
+        "fastapi_first_steps.md::md_chunk_1",
+        "fastapi_oauth2_jwt.md::md_chunk_4"
+      ],
+      "retrieved_distances": [
+        0.388182,
+        0.386972,
+        1.0,
+        0.376007,
+        0.385035
+      ],
+      "latency_ms": 2201.52,
+      "source_hit": null,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy": 0.0,
+      "answer_relevancy_reason": "The score is 0.00 because the actual output completely refuses to answer the question, failing to provide any of the requested configuration details for SQLAlchemy and Alembic in FastAPI.",
+      "contextual_recall": null,
+      "contextual_recall_reason": null
+    },
+    {
+      "id": "q10",
+      "category": "unanswerable",
+      "input": "What is the default HNSW ef_search parameter in Qdrant and how does it affect recall?",
+      "expected_output": "The provided documents do not contain information about Qdrant or its HNSW ef_search parameter.",
+      "actual_output": "I cannot answer this question from the provided documents.",
+      "expected_sources": [],
+      "retrieved_sources": [
+        "fastapi_dependencies.md",
+        "owasp_llm01_prompt_injection.md",
+        "fastapi_dependencies.md",
+        "fastapi_dependencies.md",
+        "fastapi_first_steps.md"
+      ],
+      "retrieved_chunk_ids": [
+        "fastapi_dependencies.md::md_chunk_3",
+        "owasp_llm01_prompt_injection.md::md_chunk_0",
+        "fastapi_dependencies.md::md_chunk_7",
+        "fastapi_dependencies.md::md_chunk_6",
+        "fastapi_first_steps.md::md_chunk_2"
+      ],
+      "retrieved_distances": [
+        0.454942,
+        1.0,
+        0.459363,
+        1.0,
+        0.453593
+      ],
+      "latency_ms": 2185.63,
+      "source_hit": null,
+      "faithfulness": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions detected. Great job!",
+      "answer_relevancy": 0.0,
+      "answer_relevancy_reason": "The score is 0.00 because the output falsely claims the information is missing from the provided documents instead of directly answering the user's question about Qdrant's default HNSW ef_search parameter and its effect on recall.",
+      "contextual_recall": null,
+      "contextual_recall_reason": null
+    }
+  ]
+}
