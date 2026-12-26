@@ -1,11 +1,20 @@
-"""Smoke tests for chunking, batching, and FastAPI request validation."""
+"""Smoke tests for chunking, batching, observability toggles, and FastAPI validation."""
 
 import pytest
 from fastapi.testclient import TestClient
 
 from src.api import app
+from src.config import Settings, get_settings
 from src.ingest import FixedSizeChunker
+from src.observability import get_tracer, init_tracing
 from src.store import iter_batches
+
+
+@pytest.fixture(autouse=True)
+def _disable_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests isolated from external Phoenix collectors."""
+    monkeypatch.setenv("ENABLE_TRACING", "false")
+    get_settings.cache_clear()
 
 
 def test_fixed_size_chunker_windows_and_overlap() -> None:
@@ -58,6 +67,17 @@ def test_iter_batches_splits_evenly_and_keeps_remainder() -> None:
 
 
 def test_query_endpoint_rejects_empty_question() -> None:
-    client = TestClient(app)
-    response = client.post("/query", json={"question": ""})
-    assert response.status_code == 422
+    with TestClient(app) as client:
+        response = client.post("/query", json={"question": ""})
+        assert response.status_code == 422
+
+
+def test_init_tracing_disabled_returns_none() -> None:
+    settings = Settings(GEMINI_API_KEY="test-key", ENABLE_TRACING=False)
+    assert init_tracing(settings) is None
+
+
+def test_get_tracer_works_when_tracing_disabled() -> None:
+    tracer = get_tracer("test-tracer")
+    with tracer.start_as_current_span("test.noop") as span:
+        span.set_attribute("example.key", "value")

@@ -1,5 +1,7 @@
 """FastAPI HTTP interface for the baseline RAG system."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 
@@ -9,6 +11,7 @@ from pydantic import BaseModel, Field
 from src.config import Settings, get_settings
 from src.ingest import FixedSizeChunker, ingest_documents
 from src.llm import GeminiLLMClient
+from src.observability import init_tracing
 from src.rag import RAGPipeline
 from src.store import ChromaVectorStore, GeminiEmbedder
 
@@ -106,7 +109,22 @@ def get_pipeline() -> RAGPipeline:
     )
 
 
-app = FastAPI(title="Production AI Engineering Lab — Baseline RAG v1", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Initialize tracing before handling requests and flush spans on shutdown."""
+    tracer_provider = init_tracing(get_settings())
+    try:
+        yield
+    finally:
+        if tracer_provider is not None:
+            tracer_provider.force_flush()
+
+
+app = FastAPI(
+    title="Production AI Engineering Lab — Baseline RAG v1",
+    version="0.1.0",
+    lifespan=lifespan,
+)
 
 
 @app.get("/health", response_model=HealthResponse)

@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     raw_data_dir: Path = Path("data/raw")
     chroma_dir: Path = Path("data/chroma_db")
     chroma_collection: str = "rag_docs"
+    enable_tracing: bool = Field(default=True, alias="ENABLE_TRACING")
+    phoenix_project_name: str = Field(default="ai-prod-rag", alias="PHOENIX_PROJECT_NAME")
+    phoenix_collector_endpoint: str = Field(
+        default="http://localhost:6006/v1/traces",
+        alias="PHOENIX_COLLECTOR_ENDPOINT",
+    )
 
 
 @lru_cache(maxsize=1)
