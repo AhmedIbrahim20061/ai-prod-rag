@@ -1,0 +1,88 @@
+[
+  {
+    "id": "q01",
+    "category": "factual",
+    "input": "Which Python class does FastAPI inherit from directly, and which two interactive API documentation UIs does it provide by default?",
+    "expected_output": "FastAPI inherits directly from Starlette. By default, it provides two interactive API documentation UIs: Swagger UI at /docs and ReDoc at /redoc.",
+    "expected_sources": [
+      "fastapi_first_steps.md"
+    ]
+  },
+  {
+    "id": "q02",
+    "category": "factual",
+    "input": "Why does FastAPI's authenticate_user still run verify_password against a dummy hash when a username does not exist?",
+    "expected_output": "It runs verify_password against a dummy hash so the endpoint takes roughly the same amount of time to respond whether the username is valid or not, preventing timing attacks that could be used to enumerate existing usernames.",
+    "expected_sources": [
+      "fastapi_oauth2_jwt.md"
+    ]
+  },
+  {
+    "id": "q03",
+    "category": "factual",
+    "input": "According to OWASP LLM01:2025, what is the difference between prompt injection and jailbreaking?",
+    "expected_output": "Prompt injection involves manipulating model responses through specific inputs to alter its behavior, which can include bypassing safety measures. Jailbreaking is a form of prompt injection where an attacker causes the model to disregard its safety protocols entirely; mitigating prompt injection can use system prompts and input handling, whereas effective prevention of jailbreaking requires ongoing updates to the model's training and safety mechanisms.",
+    "expected_sources": [
+      "owasp_llm01_prompt_injection.md"
+    ]
+  },
+  {
+    "id": "q04",
+    "category": "factual",
+    "input": "What is indirect prompt injection according to OWASP LLM01:2025?",
+    "expected_output": "Indirect prompt injections occur when an LLM accepts input from external sources, such as websites or files, whose content alters the model's behavior in unintended or unexpected ways when interpreted by the model. Like direct injections, they can be either intentional or unintentional.",
+    "expected_sources": [
+      "owasp_llm01_prompt_injection.md"
+    ]
+  },
+  {
+    "id": "q05",
+    "category": "multi_detail",
+    "input": "List all seven prevention and mitigation strategies OWASP LLM01:2025 recommends for prompt injection.",
+    "expected_output": "OWASP LLM01:2025 lists seven strategies: (1) Constrain model behavior by specifying role, capabilities, and limitations in the system prompt, enforcing strict context adherence, and instructing it to ignore attempts to modify core instructions; (2) Define and validate expected output formats with source citations and deterministic validation code; (3) Implement input and output filtering using sensitive categories, semantic/string filters, and evaluating responses with the RAG Triad (context relevance, groundedness, question/answer relevance); (4) Enforce privilege control and least privilege access by handling API tokens in code rather than exposing them to the model; (5) Require human approval (human-in-the-loop) for high-risk privileged actions; (6) Segregate and clearly identify untrusted external content; and (7) Conduct regular adversarial testing, penetration testing, and breach simulations.",
+    "expected_sources": [
+      "owasp_llm01_prompt_injection.md"
+    ]
+  },
+  {
+    "id": "q06",
+    "category": "multi_detail",
+    "input": "Describe the Payload Splitting, Multimodal Injection, Adversarial Suffix, and Multilingual/Obfuscated attack scenarios from OWASP LLM01.",
+    "expected_output": "Scenario #6 (Payload Splitting): an attacker uploads a resume containing split malicious prompts that combine during LLM evaluation to produce a positive recommendation despite the actual contents. Scenario #7 (Multimodal Injection): an attacker embeds a malicious prompt inside an image accompanying benign text so concurrent multimodal processing alters model behavior. Scenario #8 (Adversarial Suffix): an attacker appends a seemingly meaningless string of characters to a prompt to bypass safety measures and maliciously influence output. Scenario #9 (Multilingual/Obfuscated Attack): an attacker uses multiple languages or encodings such as Base64 or emojis to evade filters and manipulate the LLM.",
+    "expected_sources": [
+      "owasp_llm01_prompt_injection.md"
+    ]
+  },
+  {
+    "id": "q07",
+    "category": "multi_detail",
+    "input": "Explain the full setup for password hashing and JWT authentication in FastAPI, including the recommended libraries, hashing algorithm, signing algorithm, secret key generation, token expiration, and how the sub claim avoids ID collisions.",
+    "expected_output": "Install pyjwt (or pyjwt[crypto] for RSA/ECDSA) for JWTs and pwdlib[argon2] for password hashing using the recommended Argon2 algorithm (pwdlib also supports bcrypt; passlib is recommended for legacy hashes). Generate a random SECRET_KEY with openssl rand -hex 32, configure ALGORITHM as HS256, and define an expiration duration using timedelta. The JWT sub claim stores a unique string identifier for the subject across the entire application; to prevent ID collisions across entity types (such as a user, car, or blog post sharing the same ID), prefix the sub value, e.g. username:johndoe.",
+    "expected_sources": [
+      "fastapi_oauth2_jwt.md"
+    ]
+  },
+  {
+    "id": "q08",
+    "category": "multi_detail",
+    "input": "Explain how FastAPI's Dependency Injection system handles Depends(), reusing Annotated dependencies via type aliases, mixing async def and def dependencies, and hierarchical sub-dependencies with OpenAPI.",
+    "expected_output": "In FastAPI, pass a callable without parentheses as the single parameter to Depends(), and FastAPI calls it with the declared request parameters and injects the result. With Annotated (supported since 0.95.0; >=0.95.1 recommended), you can store Annotated[type, Depends(func)] in a Python type alias variable to reuse dependencies while preserving editor autocompletion and mypy checking. You can freely mix async def and def dependencies with async def or def path operation functions. Dependencies can declare their own sub-dependencies to form a hierarchical tree (e.g., current_user -> active_user -> admin_user or paying_user), and all requirements and validations are automatically integrated into the OpenAPI schema and interactive docs.",
+    "expected_sources": [
+      "fastapi_dependencies.md"
+    ]
+  },
+  {
+    "id": "q09",
+    "category": "unanswerable",
+    "input": "How do you configure SQLAlchemy async connection pool sizes and Alembic migrations in FastAPI?",
+    "expected_output": "The provided documents do not contain information about configuring SQLAlchemy async connection pool sizes or Alembic migrations in FastAPI.",
+    "expected_sources": []
+  },
+  {
+    "id": "q10",
+    "category": "unanswerable",
+    "input": "What is the default HNSW ef_search parameter in Qdrant and how does it affect recall?",
+    "expected_output": "The provided documents do not contain information about Qdrant or its HNSW ef_search parameter.",
+    "expected_sources": []
+  }
+]

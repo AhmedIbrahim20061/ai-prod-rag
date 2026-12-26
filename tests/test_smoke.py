@@ -1,10 +1,20 @@
-"""Smoke tests for chunking, batching, observability toggles, and FastAPI validation."""
+"""Smoke tests for chunking, batching, observability toggles, evals helpers, and FastAPI."""
+
+from collections import Counter
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from src.api import app
 from src.config import Settings, get_settings
+from src.evals import (
+    CaseEvalResult,
+    compute_source_hit,
+    load_golden_dataset,
+    summarize_by_category,
+    summarize_results,
+)
 from src.ingest import FixedSizeChunker
 from src.observability import get_tracer, init_tracing
 from src.store import iter_batches
@@ -81,3 +91,98 @@ def test_get_tracer_works_when_tracing_disabled() -> None:
     tracer = get_tracer("test-tracer")
     with tracer.start_as_current_span("test.noop") as span:
         span.set_attribute("example.key", "value")
+
+
+def test_golden_dataset_schema_and_distribution() -> None:
+    raw_dir = Path("data/raw")
+    raw_files = {p.name for p in raw_dir.iterdir() if p.is_file()}
+    cases = load_golden_dataset(Path("data/eval/golden_dataset.json"))
+
+    assert len(cases) == 10
+    assert len({c.id for c in cases}) == 10
+    assert Counter(c.category for c in cases) == {
+        "factual": 4,
+        "multi_detail": 4,
+        "unanswerable": 2,
+    }
+    for case in cases:
+        assert case.input.strip()
+        assert case.expected_output.strip()
+        if case.category == "unanswerable":
+            assert case.expected_sources == []
+        else:
+            assert case.expected_sources
+            assert set(case.expected_sources).issubset(raw_files)
+
+
+def test_compute_source_hit() -> None:
+    assert compute_source_hit(["a.md"], ["a.md", "b.md"]) is True
+    assert compute_source_hit(["a.md", "b.md"], ["a.md", "c.md"]) is False
+    assert compute_source_hit(["a.md", "b.md"], ["b.md", "a.md"]) is True
+    assert compute_source_hit([], ["a.md"]) is None
+
+
+def test_summarize_results_excludes_none_values() -> None:
+    cases = [
+        CaseEvalResult(
+            id="c1",
+            category="factual",
+            input="q1",
+            expected_output="e1",
+            actual_output="a1",
+            expected_sources=["a.md"],
+            retrieved_sources=["a.md"],
+            retrieved_chunk_ids=["a.md::chunk_0"],
+            retrieved_distances=[0.2],
+            latency_ms=1000.0,
+            source_hit=True,
+            faithfulness=1.0,
+            answer_relevancy=0.8,
+            contextual_recall=0.9,
+        ),
+        CaseEvalResult(
+            id="c2",
+            category="multi_detail",
+            input="q2",
+            expected_output="e2",
+            actual_output="a2",
+            expected_sources=["b.md"],
+            retrieved_sources=["c.md"],
+            retrieved_chunk_ids=["c.md::chunk_1"],
+            retrieved_distances=[0.3],
+            latency_ms=2000.0,
+            source_hit=False,
+            faithfulness=0.5,
+            answer_relevancy=0.6,
+            contextual_recall=0.5,
+        ),
+        CaseEvalResult(
+            id="c3",
+            category="unanswerable",
+            input="q3",
+            expected_output="e3",
+            actual_output="a3",
+            expected_sources=[],
+            retrieved_sources=["a.md"],
+            retrieved_chunk_ids=["a.md::chunk_2"],
+            retrieved_distances=[0.4],
+            latency_ms=1500.0,
+            source_hit=None,
+            faithfulness=1.0,
+            answer_relevancy=1.0,
+            contextual_recall=None,
+        ),
+    ]
+
+    summary = summarize_results(cases)
+    assert summary.count == 3
+    assert summary.avg_latency_ms == 1500.0
+    assert summary.source_hit_rate == 0.5
+    assert summary.avg_faithfulness == round(2.5 / 3, 4)
+    assert summary.avg_answer_relevancy == round(2.4 / 3, 4)
+    assert summary.avg_contextual_recall == 0.7
+
+    by_cat = summarize_by_category(cases)
+    assert list(by_cat.keys()) == ["factual", "multi_detail", "unanswerable"]
+    assert by_cat["unanswerable"].avg_contextual_recall is None
+    assert by_cat["unanswerable"].source_hit_rate is None

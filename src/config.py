@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(..., alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
     embedding_model: str = Field(default="gemini-embedding-001", alias="EMBEDDING_MODEL")
+    eval_judge_model: str = Field(default="gemini-3.6-flash", alias="EVAL_JUDGE_MODEL")
     embedding_batch_size: int = Field(default=50, ge=1)
     chunk_size: int = Field(default=500, ge=1)
     chunk_overlap: int = Field(default=50, ge=0)

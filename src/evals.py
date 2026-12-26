@@ -1,0 +1,411 @@
+"""Offline RAG evaluation runner using DeepEval (LLM-as-a-Judge) and deterministic metrics."""
+
+import argparse
+import json
+import os
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal, TypeVar
+
+os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")
+
+from pydantic import BaseModel, Field
+
+from src.config import get_settings
+from src.rag import build_rag_pipeline
+
+T = TypeVar("T")
+
+Category = Literal["factual", "multi_detail", "unanswerable"]
+DEFAULT_DATASET_PATH = Path("data/eval/golden_dataset.json")
+DEFAULT_OUTPUT_PATH = Path("benchmarks/v1_baseline_eval.json")
+DEFAULT_LABEL = "v1_baseline"
+
+_RETRY_DELAY_RE = re.compile(r"retry(?:Delay['\"]?\s*[:=]\s*['\"]?|\s+in\s+)(\d+(?:\.\d+)?)s", re.I)
+
+
+class GoldenCase(BaseModel):
+    """Single curated evaluation case loaded from the golden dataset."""
+
+    id: str
+    category: Category
+    input: str
+    expected_output: str
+    expected_sources: list[str] = Field(default_factory=list)
+
+
+class CaseEvalResult(BaseModel):
+    """Evaluation output for a single golden test case."""
+
+    id: str
+    category: Category
+    input: str
+    expected_output: str
+    actual_output: str
+    expected_sources: list[str]
+    retrieved_sources: list[str]
+    retrieved_chunk_ids: list[str]
+    retrieved_distances: list[float]
+    latency_ms: float
+    source_hit: bool | None
+    faithfulness: float | None = None
+    faithfulness_reason: str | None = None
+    answer_relevancy: float | None = None
+    answer_relevancy_reason: str | None = None
+    contextual_recall: float | None = None
+    contextual_recall_reason: str | None = None
+
+
+class MetricSummary(BaseModel):
+    """Aggregate averages across a subset of evaluation results."""
+
+    count: int
+    avg_latency_ms: float | None
+    source_hit_rate: float | None
+    avg_faithfulness: float | None
+    avg_answer_relevancy: float | None
+    avg_contextual_recall: float | None
+
+
+class EvalReport(BaseModel):
+    """Complete benchmark report written to disk for cross-version comparisons."""
+
+    label: str
+    timestamp_utc: str
+    generator_model: str
+    embedding_model: str
+    judge_model: str
+    top_k: int
+    chunk_size: int
+    chunk_overlap: int
+    dataset_path: str
+    aggregate: MetricSummary
+    by_category: dict[str, MetricSummary]
+    cases: list[CaseEvalResult]
+
+
+def load_golden_dataset(path: Path = DEFAULT_DATASET_PATH) -> list[GoldenCase]:
+    """Load and validate the golden dataset JSON file."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return [GoldenCase.model_validate(item) for item in raw]
+
+
+def compute_source_hit(expected_sources: list[str], retrieved_sources: list[str]) -> bool | None:
+    """Return True if all expected sources were retrieved, or None when none are expected."""
+    if not expected_sources:
+        return None
+    return set(expected_sources).issubset(set(retrieved_sources))
+
+
+def _mean_or_none(values: list[float], digits: int = 4) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / len(values), digits)
+
+
+def summarize_results(cases: list[CaseEvalResult]) -> MetricSummary:
+    """Compute aggregate averages over non-null values for each metric."""
+    hit_values = [1.0 if c.source_hit else 0.0 for c in cases if c.source_hit is not None]
+    faith_values = [c.faithfulness for c in cases if c.faithfulness is not None]
+    rel_values = [c.answer_relevancy for c in cases if c.answer_relevancy is not None]
+    recall_values = [c.contextual_recall for c in cases if c.contextual_recall is not None]
+    latency_values = [c.latency_ms for c in cases]
+
+    return MetricSummary(
+        count=len(cases),
+        avg_latency_ms=_mean_or_none(latency_values, digits=2),
+        source_hit_rate=_mean_or_none(hit_values, digits=4),
+        avg_faithfulness=_mean_or_none(faith_values, digits=4),
+        avg_answer_relevancy=_mean_or_none(rel_values, digits=4),
+        avg_contextual_recall=_mean_or_none(recall_values, digits=4),
+    )
+
+
+def summarize_by_category(cases: list[CaseEvalResult]) -> dict[str, MetricSummary]:
+    """Group evaluation results by category and compute summary metrics for each."""
+    ordered_categories: list[str] = ["factual", "multi_detail", "unanswerable"]
+    grouped: dict[str, list[CaseEvalResult]] = {}
+    for case in cases:
+        grouped.setdefault(case.category, []).append(case)
+
+    summary: dict[str, MetricSummary] = {}
+    for cat in ordered_categories:
+        if cat in grouped:
+            summary[cat] = summarize_results(grouped[cat])
+    for cat, items in grouped.items():
+        if cat not in summary:
+            summary[cat] = summarize_results(items)
+    return summary
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return (
+        "429" in text
+        or "resource_exhausted" in text
+        or "rate limit" in text
+        or "quota exceeded" in text
+        or "503" in text
+        or "504" in text
+        or "unavailable" in text
+        or "high demand" in text
+        or "deadline_exceeded" in text
+        or "timeouterror" in text
+    )
+
+
+def _extract_retry_delay(exc: Exception) -> float | None:
+    match = _RETRY_DELAY_RE.search(str(exc))
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def run_with_backoff(
+    fn: Callable[[], T],
+    *,
+    max_retries: int = 5,
+    base_delay_s: float = 15.0,
+    max_delay_s: float = 90.0,
+) -> T:
+    """Execute a callable with exponential backoff on transient HTTP 429/503 errors."""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_retryable_error(exc) or attempt >= max_retries:
+                raise
+            hinted = _extract_retry_delay(exc)
+            delay = hinted + 2.0 if hinted is not None else min(base_delay_s * (2**attempt), max_delay_s)
+            print(
+                f"    [transient-error] retry {attempt + 1}/{max_retries} in {delay:.1f}s ({type(exc).__name__})...",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise RuntimeError("Exhausted retries unexpectedly.")
+
+
+def _fmt(val: float | bool | None, *, is_ms: bool = False) -> str:
+    if val is None:
+        return "n/a"
+    if isinstance(val, bool):
+        return "HIT" if val else "MISS"
+    return f"{val:.1f}" if is_ms else f"{val:.2f}"
+
+
+def print_summary_table(report: EvalReport) -> None:
+    """Print a clean per-case, category, and aggregate evaluation summary."""
+    print("\n" + "=" * 88)
+    print(
+        f"Benchmark: {report.label} | Generator: {report.generator_model} | "
+        f"Judge: {report.judge_model} | top_k={report.top_k} | "
+        f"chunk={report.chunk_size}/{report.chunk_overlap}"
+    )
+    print("=" * 88)
+    print(
+        f"{'ID':<5} {'Category':<14} {'Latency':>9} {'SrcHit':>8} "
+        f"{'Faithful':>10} {'Relevancy':>10} {'CtxRecall':>10}"
+    )
+    print("-" * 88)
+    for c in report.cases:
+        print(
+            f"{c.id:<5} {c.category:<14} {_fmt(c.latency_ms, is_ms=True) + 'ms':>9} "
+            f"{_fmt(c.source_hit):>8} {_fmt(c.faithfulness):>10} "
+            f"{_fmt(c.answer_relevancy):>10} {_fmt(c.contextual_recall):>10}"
+        )
+
+    print("-" * 88)
+    print("Category Breakdown:")
+    for cat, summary in report.by_category.items():
+        print(
+            f"  {cat:<14} (n={summary.count:<2})  latency={_fmt(summary.avg_latency_ms, is_ms=True)}ms  "
+            f"src_hit={_fmt(summary.source_hit_rate)}  faith={_fmt(summary.avg_faithfulness)}  "
+            f"rel={_fmt(summary.avg_answer_relevancy)}  ctx_rec={_fmt(summary.avg_contextual_recall)}"
+        )
+
+    agg = report.aggregate
+    print("-" * 88)
+    print(
+        f"OVERALL (n={agg.count})      latency={_fmt(agg.avg_latency_ms, is_ms=True)}ms  "
+        f"src_hit={_fmt(agg.source_hit_rate)}  faith={_fmt(agg.avg_faithfulness)}  "
+        f"rel={_fmt(agg.avg_answer_relevancy)}  ctx_rec={_fmt(agg.avg_contextual_recall)}"
+    )
+    print("=" * 88 + "\n")
+
+
+def run_evaluation(
+    label: str = DEFAULT_LABEL,
+    output_path: Path = DEFAULT_OUTPUT_PATH,
+    dataset_path: Path = DEFAULT_DATASET_PATH,
+    judge_model_name: str | None = None,
+    inter_metric_sleep_s: float = 1.5,
+) -> EvalReport:
+    """Run offline evaluation of the real RAGPipeline against the golden dataset."""
+    os.environ["ENABLE_TRACING"] = "false"
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    from deepeval.metrics import (
+        AnswerRelevancyMetric,
+        ContextualRecallMetric,
+        FaithfulnessMetric,
+    )
+    from deepeval.models import GeminiModel
+    from deepeval.test_case import LLMTestCase
+
+    resolved_judge_model = judge_model_name or settings.eval_judge_model
+    cases = load_golden_dataset(dataset_path)
+    pipeline = build_rag_pipeline(settings)
+
+    # Leave temperature unset so DeepEval preserves Gemini 3's default (1.0).
+    judge_model = GeminiModel(
+        model=resolved_judge_model,
+        api_key=settings.gemini_api_key,
+    )
+
+    results: list[CaseEvalResult] = []
+    total = len(cases)
+
+    for idx, case in enumerate(cases, start=1):
+        print(f"[{idx}/{total}] {case.id} ({case.category}): {case.input[:70]}...", flush=True)
+        rag_result = run_with_backoff(lambda q=case.input: pipeline.query(q))
+
+        retrieved_sources = [str(c.metadata.get("source", "unknown")) for c in rag_result.chunks]
+        retrieved_chunk_ids = [c.id for c in rag_result.chunks]
+        retrieved_distances = [float(c.distance) for c in rag_result.chunks]
+        retrieval_context = [c.text for c in rag_result.chunks]
+        source_hit = compute_source_hit(case.expected_sources, retrieved_sources)
+
+        test_case = LLMTestCase(
+            input=case.input,
+            actual_output=rag_result.answer,
+            expected_output=case.expected_output,
+            retrieval_context=retrieval_context,
+        )
+
+        faith_metric = FaithfulnessMetric(
+            model=judge_model,
+            async_mode=False,
+            include_reason=True,
+        )
+        run_with_backoff(lambda m=faith_metric, tc=test_case: m.measure(tc))
+        if inter_metric_sleep_s > 0:
+            time.sleep(inter_metric_sleep_s)
+
+        rel_metric = AnswerRelevancyMetric(
+            model=judge_model,
+            async_mode=False,
+            include_reason=True,
+        )
+        run_with_backoff(lambda m=rel_metric, tc=test_case: m.measure(tc))
+        if inter_metric_sleep_s > 0:
+            time.sleep(inter_metric_sleep_s)
+
+        ctx_recall_score: float | None = None
+        ctx_recall_reason: str | None = None
+        if case.category != "unanswerable":
+            recall_metric = ContextualRecallMetric(
+                model=judge_model,
+                async_mode=False,
+                include_reason=True,
+            )
+            run_with_backoff(lambda m=recall_metric, tc=test_case: m.measure(tc))
+            ctx_recall_score = (
+                round(float(recall_metric.score), 4) if recall_metric.score is not None else None
+            )
+            ctx_recall_reason = recall_metric.reason
+            if inter_metric_sleep_s > 0:
+                time.sleep(inter_metric_sleep_s)
+
+        case_result = CaseEvalResult(
+            id=case.id,
+            category=case.category,
+            input=case.input,
+            expected_output=case.expected_output,
+            actual_output=rag_result.answer,
+            expected_sources=case.expected_sources,
+            retrieved_sources=retrieved_sources,
+            retrieved_chunk_ids=retrieved_chunk_ids,
+            retrieved_distances=retrieved_distances,
+            latency_ms=rag_result.latency_ms,
+            source_hit=source_hit,
+            faithfulness=(
+                round(float(faith_metric.score), 4) if faith_metric.score is not None else None
+            ),
+            faithfulness_reason=faith_metric.reason,
+            answer_relevancy=(
+                round(float(rel_metric.score), 4) if rel_metric.score is not None else None
+            ),
+            answer_relevancy_reason=rel_metric.reason,
+            contextual_recall=ctx_recall_score,
+            contextual_recall_reason=ctx_recall_reason,
+        )
+        results.append(case_result)
+        print(
+            f"    -> latency={case_result.latency_ms}ms | src_hit={_fmt(case_result.source_hit)} | "
+            f"faith={_fmt(case_result.faithfulness)} | rel={_fmt(case_result.answer_relevancy)} | "
+            f"ctx_rec={_fmt(case_result.contextual_recall)}",
+            flush=True,
+        )
+
+    report = EvalReport(
+        label=label,
+        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+        generator_model=settings.gemini_model,
+        embedding_model=settings.embedding_model,
+        judge_model=resolved_judge_model,
+        top_k=settings.top_k,
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+        dataset_path=dataset_path.as_posix(),
+        aggregate=summarize_results(results),
+        by_category=summarize_by_category(results),
+        cases=results,
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    print_summary_table(report)
+    print(f"Saved evaluation report to {output_path.as_posix()}", flush=True)
+    return report
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for reusable evaluation benchmark runs."""
+    parser = argparse.ArgumentParser(description="Run DeepEval offline RAG evaluation benchmark.")
+    parser.add_argument(
+        "--label",
+        default=DEFAULT_LABEL,
+        help="Benchmark label stored inside the JSON report (default: v1_baseline).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT_PATH,
+        help="Output JSON report path (default: benchmarks/v1_baseline_eval.json).",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=DEFAULT_DATASET_PATH,
+        help="Golden dataset JSON path (default: data/eval/golden_dataset.json).",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default=None,
+        help="Override EVAL_JUDGE_MODEL for this benchmark run.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    run_evaluation(
+        label=args.label,
+        output_path=args.output,
+        dataset_path=args.dataset,
+        judge_model_name=args.judge_model,
+    )
