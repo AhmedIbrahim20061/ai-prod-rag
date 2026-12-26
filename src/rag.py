@@ -2,9 +2,11 @@
 
 import json
 import time
+from collections.abc import Callable
 
 from src.config import Settings, get_settings
 from src.embedder import build_embedder
+from src.finops import CostEstimator, MetricsRegistry, build_response_cache
 from src.guardrails import ALL_QUARANTINED_REFUSAL, GuardrailViolation, build_guardrails
 from src.interfaces import (
     ContextGuardrail,
@@ -15,6 +17,7 @@ from src.interfaces import (
     OutputGuardrail,
     RAGResult,
     Reranker,
+    ResponseCache,
     RetrievedChunk,
     VectorStore,
 )
@@ -41,6 +44,10 @@ class RAGPipeline:
         input_guardrail: InputGuardrail | None = None,
         context_guardrail: ContextGuardrail | None = None,
         output_guardrail: OutputGuardrail | None = None,
+        response_cache: ResponseCache | None = None,
+        cost_estimator: CostEstimator | None = None,
+        metrics_registry: MetricsRegistry | None = None,
+        corpus_version_fn: Callable[[], int] | None = None,
     ) -> None:
         self._embedder = embedder
         self._vector_store = vector_store
@@ -54,6 +61,10 @@ class RAGPipeline:
         self._input_guardrail = input_guardrail
         self._context_guardrail = context_guardrail
         self._output_guardrail = output_guardrail
+        self._response_cache = response_cache
+        self._cost_estimator = cost_estimator
+        self._metrics_registry = metrics_registry
+        self._corpus_version_fn = corpus_version_fn
 
     def query(self, question: str, top_k: int | None = None) -> RAGResult:
         """Run input guardrail, retrieve, run context guardrail, generate, and sanitize output."""
@@ -62,6 +73,8 @@ class RAGPipeline:
         tracer = get_tracer(__name__)
 
         use_hybrid = self._retrieval_mode == "hybrid" and self._lexical_store is not None
+        input_redactions: list[str] = []
+        output_redactions: list[str] = []
         all_redactions: list[str] = []
         quarantined_ids: list[str] = []
 
@@ -70,7 +83,7 @@ class RAGPipeline:
             query_span.set_attribute("rag.retrieval_mode", "hybrid" if use_hybrid else "dense")
             query_span.set_attribute("rag.reranker_enabled", self._reranker is not None)
 
-            # 1. Input guardrail runs BEFORE setting input.value, embedding, or retrieval.
+            # 1. Input guardrail runs BEFORE setting input.value, cache lookup, embedding, or retrieval.
             safe_question = question
             k = requested_k
             if self._input_guardrail is not None:
@@ -83,10 +96,13 @@ class RAGPipeline:
                         inp_span.set_attribute("guardrail.findings", exc.findings)
                         query_span.set_attribute("guardrail.blocked", True)
                         query_span.set_attribute("guardrail.block_stage", "input")
+                        if self._metrics_registry is not None:
+                            self._metrics_registry.record_guardrail_block()
                         raise
                     safe_question = inp_res.text
                     k = inp_res.top_k
-                    all_redactions.extend(inp_res.redactions)
+                    input_redactions = list(inp_res.redactions)
+                    all_redactions.extend(input_redactions)
                     inp_span.set_attribute("guardrail.action", inp_res.action)
                     inp_span.set_attribute("guardrail.findings", inp_res.findings)
                     inp_span.set_attribute("guardrail.redactions", inp_res.redactions)
@@ -97,6 +113,73 @@ class RAGPipeline:
             query_span.set_attribute("input.value", safe_question)
             query_span.set_attribute("rag.question", safe_question)
             query_span.set_attribute("rag.top_k", k)
+
+            # 1b. Config-aware TTL cache lookup runs AFTER input guardrails and BEFORE retrieval/LLM.
+            cache_key: str | None = None
+            if self._response_cache is not None:
+                embedder_id = (
+                    f"{getattr(self._embedder, 'provider', 'unknown')}:"
+                    f"{getattr(self._embedder, 'model_name', type(self._embedder).__name__)}"
+                )
+                llm_id = (
+                    f"{getattr(self._llm_client, 'provider', 'unknown')}:"
+                    f"{getattr(self._llm_client, 'model_name', type(self._llm_client).__name__)}"
+                )
+                corpus_version = (
+                    self._corpus_version_fn() if self._corpus_version_fn is not None else 1
+                )
+                cache_key = self._response_cache.make_key(
+                    question=safe_question,
+                    top_k=k,
+                    embedder_id=embedder_id,
+                    llm_id=llm_id,
+                    retrieval_mode="hybrid" if use_hybrid else "dense",
+                    reranker_model=self._reranker.model_name if self._reranker is not None else "none",
+                    corpus_version=corpus_version,
+                )
+                cached = self._response_cache.get(cache_key)
+                if cached is not None:
+                    merged_redactions = list(input_redactions)
+                    for item in cached.guardrail_redactions:
+                        if item not in merged_redactions:
+                            merged_redactions.append(item)
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    hit_result = cached.model_copy(
+                        deep=True,
+                        update={
+                            "question": safe_question,
+                            "latency_ms": latency_ms,
+                            "retrieval_latency_ms": 0.0,
+                            "generation_latency_ms": 0.0,
+                            "guardrail_redactions": merged_redactions,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "estimated_cost_usd": 0.0,
+                            "cache_hit": True,
+                        },
+                    )
+                    query_span.set_attribute("cache.hit", True)
+                    query_span.set_attribute("finops.prompt_tokens", 0)
+                    query_span.set_attribute("finops.completion_tokens", 0)
+                    query_span.set_attribute("finops.estimated_cost_usd", 0.0)
+                    query_span.set_attribute("output.value", hit_result.answer)
+                    query_span.set_attribute("rag.answer_length", len(hit_result.answer))
+                    query_span.set_attribute("rag.retrieval_latency_ms", 0.0)
+                    query_span.set_attribute("rag.generation_latency_ms", 0.0)
+                    query_span.set_attribute("rag.latency_ms", latency_ms)
+                    if self._metrics_registry is not None:
+                        self._metrics_registry.record_query(
+                            cache_hit=True,
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            estimated_cost_usd=0.0,
+                            quarantined_count=0,
+                            redaction_count=len(merged_redactions),
+                            output_replaced=False,
+                        )
+                    return hit_result
+
+            query_span.set_attribute("cache.hit", False)
 
             candidate_k = max(self._hybrid_candidate_k, k) if (use_hybrid or self._reranker) else k
 
@@ -233,6 +316,19 @@ class RAGPipeline:
                     query_span.set_attribute("rag.answer_length", len(answer))
                     query_span.set_attribute("rag.generation_latency_ms", 0.0)
                     query_span.set_attribute("rag.latency_ms", latency_ms)
+                    query_span.set_attribute("finops.prompt_tokens", 0)
+                    query_span.set_attribute("finops.completion_tokens", 0)
+                    query_span.set_attribute("finops.estimated_cost_usd", 0.0)
+                    if self._metrics_registry is not None:
+                        self._metrics_registry.record_query(
+                            cache_hit=False,
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            estimated_cost_usd=0.0,
+                            quarantined_count=len(quarantined_ids),
+                            redaction_count=len(all_redactions),
+                            output_replaced=False,
+                        )
                     return RAGResult(
                         question=safe_question,
                         answer=answer,
@@ -242,26 +338,56 @@ class RAGPipeline:
                         generation_latency_ms=0.0,
                         guardrail_redactions=all_redactions,
                         quarantined_chunk_ids=quarantined_ids,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        estimated_cost_usd=0.0,
+                        cache_hit=False,
                     )
 
             # 4. LLM generation with structurally isolated <retrieved_context> blocks.
             t_gen = time.perf_counter()
-            raw_answer = self._llm_client.generate(question=safe_question, context_chunks=chunks)
+            prompt_tokens: int | None = None
+            completion_tokens: int | None = None
+            gen_with_usage = getattr(self._llm_client, "generate_with_usage", None)
+            if callable(gen_with_usage):
+                llm_resp = gen_with_usage(question=safe_question, context_chunks=chunks)
+                raw_answer = llm_resp.text
+                prompt_tokens = llm_resp.prompt_tokens
+                completion_tokens = llm_resp.completion_tokens
+            else:
+                raw_answer = self._llm_client.generate(question=safe_question, context_chunks=chunks)
             generation_latency_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
 
             # 5. Output guardrail sanitizes PII/secrets, strips external images, blocks prompt leaks.
             answer = raw_answer
+            output_action = "allow"
             if self._output_guardrail is not None:
                 with tracer.start_as_current_span("rag.guardrail_output") as out_span:
                     out_res = self._output_guardrail.check(raw_answer)
                     answer = out_res.text
-                    for item in out_res.redactions:
+                    output_action = out_res.action
+                    output_redactions = list(out_res.redactions)
+                    for item in output_redactions:
                         if item not in all_redactions:
                             all_redactions.append(item)
                     out_span.set_attribute("guardrail.action", out_res.action)
                     out_span.set_attribute("guardrail.findings", out_res.findings)
                     out_span.set_attribute("guardrail.redactions", out_res.redactions)
                     out_span.set_attribute("guardrail.latency_ms", out_res.latency_ms)
+
+            estimated_cost_usd: float | None = None
+            if self._cost_estimator is not None:
+                llm_provider = str(getattr(self._llm_client, "provider", "unknown"))
+                llm_model = str(
+                    getattr(self._llm_client, "model_name", type(self._llm_client).__name__)
+                )
+                estimated_cost_usd = self._cost_estimator.estimate(
+                    provider=llm_provider,
+                    model=llm_model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    base_url=getattr(self._llm_client, "base_url", None),
+                )
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -270,8 +396,14 @@ class RAGPipeline:
             query_span.set_attribute("rag.answer_length", len(answer))
             query_span.set_attribute("rag.generation_latency_ms", generation_latency_ms)
             query_span.set_attribute("rag.latency_ms", latency_ms)
+            if prompt_tokens is not None:
+                query_span.set_attribute("finops.prompt_tokens", prompt_tokens)
+            if completion_tokens is not None:
+                query_span.set_attribute("finops.completion_tokens", completion_tokens)
+            if estimated_cost_usd is not None:
+                query_span.set_attribute("finops.estimated_cost_usd", estimated_cost_usd)
 
-            return RAGResult(
+            result = RAGResult(
                 question=safe_question,
                 answer=answer,
                 chunks=chunks,
@@ -280,7 +412,38 @@ class RAGPipeline:
                 generation_latency_ms=generation_latency_ms,
                 guardrail_redactions=all_redactions,
                 quarantined_chunk_ids=quarantined_ids,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                estimated_cost_usd=estimated_cost_usd,
+                cache_hit=False,
             )
+
+            # Never cache security refusals (quarantined chunks or replaced prompt leaks).
+            # Store only output_redactions in cached entry so prior callers' input redactions never leak.
+            if (
+                self._response_cache is not None
+                and cache_key is not None
+                and not quarantined_ids
+                and output_action != "replace"
+            ):
+                cacheable = result.model_copy(
+                    deep=True,
+                    update={"guardrail_redactions": list(output_redactions)},
+                )
+                self._response_cache.set(cache_key, cacheable)
+
+            if self._metrics_registry is not None:
+                self._metrics_registry.record_query(
+                    cache_hit=False,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    estimated_cost_usd=estimated_cost_usd,
+                    quarantined_count=len(quarantined_ids),
+                    redaction_count=len(all_redactions),
+                    output_replaced=output_action == "replace",
+                )
+
+            return result
 
 
 def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
@@ -304,6 +467,8 @@ def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
         else None
     )
     input_guard, context_guard, output_guard = build_guardrails(cfg)
+    response_cache = build_response_cache(cfg)
+    cost_estimator = CostEstimator() if cfg.enable_cost_tracking else None
     return RAGPipeline(
         embedder=embedder,
         vector_store=vector_store,
@@ -317,4 +482,6 @@ def build_rag_pipeline(settings: Settings | None = None) -> RAGPipeline:
         input_guardrail=input_guard,
         context_guardrail=context_guard,
         output_guardrail=output_guard,
+        response_cache=response_cache,
+        cost_estimator=cost_estimator,
     )

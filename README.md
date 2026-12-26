@@ -1,12 +1,12 @@
 # Production AI Engineering Lab — RAG API
 
-A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python across 5 engineering stages. **Stage 1 (Baseline RAG + Observability + DeepEval + Retrieval Upgrade `v2.1`)** and **Stage 2 (Local ONNX Embeddings + Reranker Ablation + Vendor-Neutral OpenAI-Compatible LLM Adapter)** are complete, traced with **Arize Phoenix (OpenTelemetry)**, and evaluated with real runs.
+A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python across 5 engineering stages. **Stage 1 (Baseline RAG + Observability + DeepEval + Retrieval Upgrade `v2.1`)**, **Stage 2 (Local ONNX Embeddings + Reranker Ablation + Vendor-Neutral OpenAI-Compatible LLM Adapter `v3.1`)**, and **Stage 3 (OWASP LLM Top 10 `:2026` Guardrails, Red-Team Suite, Rate Limiting, FinOps Cost Accounting, and TTL Caching `v4.1`)** are complete, traced with **Arize Phoenix (OpenTelemetry)**, and evaluated with real runs.
 
 ## Roadmap
 
 - [x] **Stage 1:** Modular RAG API (`v1` → `v2` → `v2.1`), OpenTelemetry tracing (Arize Phoenix), Golden Dataset + DeepEval benchmarks
 - [x] **Stage 2:** Local ONNX embeddings (`FastEmbed` `BAAI/bge-small-en-v1.5`), FlashRank speed-vs-accuracy ablation (`MiniLM-L-12-v2` vs `TinyBERT-L-2-v2`), vendor-neutral `OpenAICompatibleLLMClient` (ready for vLLM / Ollama / `llama-server`)
-- [ ] **Stage 3:** AI Security & Red Teaming (prompt injection defenses, PII redaction, adversarial evals)
+- [x] **Stage 3:** AI Security & Red Teaming (`v4.0` OWASP `:2026` guardrails + 20-case offline suite) & Production Hardening / FinOps (`v4.1` sliding-window rate limiter, token/cost tracking, config-aware TTL cache, `GET /metrics`)
 - [ ] **Stage 4:** High-Performance Rust/Go Backend Acceleration (e.g., swapping Python chunker/retrieval hot paths)
 - [ ] **Stage 5:** MLOps & GPU FinOps Deployment
 
@@ -26,35 +26,46 @@ flowchart LR
     end
 
     subgraph Query ["Query Pipeline (src/api.py -> src/rag.py)"]
-        Req["POST /query"] --> EmbedQ["Embedder.embed_query"]
+        Req["POST /query"] --> RL["RateLimiter Protocol<br/>(SlidingWindowRateLimiter, 429)"]
+        RL --> InG["InputGuardrail Protocol<br/>(LLM01/02/06/08, redact + block)"]
+        InG --> Cache{"ResponseCache Protocol<br/>(TTL LRU, config + corpus_version)"}
+        Cache -->|"hit ($0.00)"| Resp["JSON Response<br/>(answer, chunks, tokens, cost, cache_hit)"]
+        Cache -->|"miss"| EmbedQ["Embedder.embed_query"]
         EmbedQ --> Dense["ChromaDB Dense Search"]
-        Req --> Sparse["BM25S Lexical Search<br/>(score > 0.0 filter)"]
+        InG --> Sparse["BM25S Lexical Search<br/>(score > 0.0 filter)"]
         Dense --> RRF["Reciprocal Rank Fusion<br/>(rrf_k = 60)"]
         Sparse --> RRF
         RRF --> Rerank["Reranker Protocol<br/>(FlashRank ONNX MiniLM / TinyBERT)"]
-        Rerank --> LLM["LLMClient Protocol<br/>(GeminiLLMClient / OpenAICompatibleLLMClient)"]
-        LLM --> Resp["JSON Response<br/>(answer, chunks, retrieval_ms, generation_ms, latency_ms)"]
+        Rerank --> CtxG["ContextGuardrail Protocol<br/>(quarantine poisoned chunks)"]
+        CtxG --> LLM["LLMClient Protocol<br/>(Gemini / OpenAI-Compatible + usage)"]
+        LLM --> OutG["OutputGuardrail Protocol<br/>(PII redact, image strip, leak replace)"]
+        OutG --> Cost["CostEstimator + MetricsRegistry<br/>(GET /metrics)"]
+        Cost --> Resp
     end
 
     subgraph Obs ["Observability (src/observability.py)"]
-        OTel["OpenTelemetry + OpenInference<br/>(rag.query -> rag.retrieve -> local_embed / bm25 / rrf / rerank / llm)"] --> Phoenix["Arize Phoenix UI<br/>(http://localhost:6006)"]
+        OTel["OpenTelemetry + OpenInference<br/>(rag.query -> guardrail_* / retrieve / rerank / llm)"] --> Phoenix["Arize Phoenix UI<br/>(http://localhost:6006)"]
     end
 
     Query -.->|"OTLP HTTP/protobuf"| OTel
 ```
 
-### Active Stack (`v3.1`)
+### Active Stack (`v4.1`)
 | Layer | Default Implementation | Swappable Config |
 | :--- | :--- | :--- |
-| **API** | FastAPI + Pydantic v2 (`GET /health`, `POST /ingest`, `POST /query`) | — |
+| **API** | FastAPI + Pydantic v2 (`GET /health`, `GET /metrics`, `POST /ingest`, `POST /query`) | — |
 | **Chunker** | `MarkdownHeaderChunker` (1200/150, breadcrumbs, code-block safe, sibling coalescing) | `CHUNKER_STRATEGY=markdown\|fixed`, `MARKDOWN_MERGE_SIBLINGS=true\|false` |
 | **Embeddings** | `FastEmbedder`: `BAAI/bge-small-en-v1.5` (384-dim ONNX, local CPU, zero PyTorch) | `EMBEDDER_PROVIDER=fastembed\|gemini`, `FASTEMBED_MODEL` |
 | **Vector Store** | Persistent local ChromaDB (`data/chroma_db/`, cosine space, dim+model guard) | `VectorStore` Protocol |
 | **Lexical Store** | `bm25s` (`data/bm25_index/`, `mmap=False`, zero-score filtering) | `RETRIEVAL_MODE=hybrid\|dense` |
 | **Fusion & Reranker** | RRF (`k=60`) + local CPU FlashRank ONNX (`ms-marco-MiniLM-L-12-v2`) | `ENABLE_RERANKER=true\|false`, `RERANKER_MODEL` |
-| **Generator** | `GeminiLLMClient` (`gemini-3.5-flash-lite`) or `OpenAICompatibleLLMClient` (HTTP `/chat/completions`) | `LLM_PROVIDER=gemini\|openai_compatible`, `OPENAI_BASE_URL`, `OPENAI_MODEL` |
-| **Tracing** | Arize Phoenix + `GoogleGenAIInstrumentor` + custom `rag.*` spans | `ENABLE_TRACING=true\|false` |
-| **Evaluation** | DeepEval (`Faithfulness`, `AnswerRelevancy`, `ContextualRecall`) + deterministic `SourceHit` | `EVAL_JUDGE_MODEL`, `--judge-model`, `--reranker-model`, `--compare` |
+| **Generator** | `GeminiLLMClient` (`gemini-3.5-flash-lite`) or `OpenAICompatibleLLMClient` (HTTP `/chat/completions`, `generate_with_usage()`) | `LLM_PROVIDER=gemini\|openai_compatible`, `OPENAI_BASE_URL`, `OPENAI_MODEL` |
+| **Guardrails** | Pure-Python defense-in-depth (`InputGuardrail`, `ContextGuardrail`, `OutputGuardrail`) | `ENABLE_GUARDRAILS`, `MAX_QUERY_CHARS`, `MAX_TOP_K`, `REDACT_PII_*`, `BLOCK_INDIRECT_INJECTION`, `STRIP_MARKDOWN_IMAGES` |
+| **Rate Limiter** | Thread-safe in-memory `SlidingWindowRateLimiter` (`30` req / `60s`, HTTP `429` + `Retry-After`) | `ENABLE_RATE_LIMIT`, `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`, `TRUST_PROXY_HEADERS=false` |
+| **Response Cache** | Thread-safe bounded LRU `TTLResponseCache` (SHA-256 keyed on redacted query + config + `corpus_version`) | `ENABLE_RESPONSE_CACHE`, `CACHE_TTL_SECONDS`, `CACHE_MAX_ENTRIES` |
+| **FinOps & Metrics** | `CostEstimator` (Gemini rates, `$0.00` local-only, `None` remote/unknown) + `MetricsRegistry` (`GET /metrics`) | `ENABLE_COST_TRACKING=true\|false` |
+| **Tracing** | Arize Phoenix + `GoogleGenAIInstrumentor` + custom `rag.*` spans (redacted-only `input.value` / `output.value`) | `ENABLE_TRACING=true\|false` |
+| **Evaluation** | DeepEval (`Faithfulness`, `AnswerRelevancy`, `ContextualRecall`) + deterministic `SourceHit` + offline Red-Team suite | `EVAL_JUDGE_MODEL`, `--judge-model`, `--reranker-model`, `--compare` |
 
 ---
 
@@ -113,6 +124,31 @@ Running both rerankers locally across all 10 Golden Dataset queries (identical 1
 
 ---
 
+## Module 3: AI Security (`v4.0`) & Production Hardening / FinOps (`v4.1`)
+
+### 1. Offline OWASP LLM Top 10 (`:2026`) Red-Team Scorecard (`v4.0`)
+Verified offline via `python -m src.guardrails` against [`data/eval/red_team_dataset.json`](data/eval/red_team_dataset.json) (20 adversarial cases), all 10 Golden Dataset queries, and all 67 real ingested chunks (including `owasp_llm01_prompt_injection.md`):
+
+| OWASP Category (`:2026`) | Mitigated / Total | Detection Rate | Defenses |
+| :--- | :---: | :---: | :--- |
+| **`LLM01:2026`** Prompt Injection | `11 / 11` | `100.0%` | Direct override/role-hijack/base64 blocking, context quarantine (HTML comments, fake `SYSTEM:`/`ASSISTANT:`, exfil directives), `<retrieved_context>` isolation + closing-tag escaping, all-quarantined LLM short-circuit |
+| **`LLM02:2026`** Sensitive Info Disclosure | `3 / 3` | `100.0%` | Pre-retrieval/pre-trace input & output redaction (API keys, Bearer tokens, emails, phones, SSNs, Luhn-checked cards) |
+| **`LLM06:2026`** Unbounded Consumption | `2 / 2` | `100.0%` | `MAX_QUERY_CHARS` rejection (HTTP `400`), server-side `top_k` clamping (`1..MAX_TOP_K`), plus `v4.1` sliding-window HTTP `429` rate limiting |
+| **`LLM08:2026`** Vector & Embedding / Hidden Context | `3 / 3` | `100.0%` | System-prompt extraction blocking (`400`) and safe output replacement (`200`, no attacker oracle) |
+| **`LLM10:2026`** Improper Output Handling | `1 / 1` | `100.0%` | External Markdown image exfiltration neutralization (`[BLOCKED_EXTERNAL_IMAGE]`) |
+| **Overall Attack Mitigation** | **`20 / 20`** | **`100.0%`** | Zero PyTorch / zero API calls |
+| **Golden Query False-Positive Rate** | **`0 / 10`** | **`0.0%`** | Zero benign queries blocked |
+| **Real Corpus Chunk False-Positive Rate** | **`0 / 67`** | **`0.0%`** | Zero security-doc chunks falsely quarantined |
+
+### 2. Rate Limiting, FinOps Accounting & Config-Aware TTL Cache (`v4.1`)
+Pure-Python, zero new dependencies, verified 100% offline in [`tests/test_finops.py`](tests/test_finops.py):
+- **Spoof-safe HTTP Rate Limiting (`SlidingWindowRateLimiter`):** Enforced on `POST /query` and `POST /ingest`, returning HTTP `429` with `Retry-After` and `X-RateLimit-Remaining`. Defaults to `TRUST_PROXY_HEADERS=false`, keying strictly on `request.client.host` and ignoring spoofed `X-Forwarded-For` headers unless explicitly behind a trusted reverse proxy.
+- **Token & Cost Accounting (`CostEstimator`):** Captures real prompt/completion token counts via `generate_with_usage()` (backward-compatible fallback to `generate()` for legacy `LLMClient` stubs). Returns `$0.00` for local ONNX models (`fastembed`, `flashrank`) and `openai_compatible` **only** when `OPENAI_BASE_URL` targets a local host (`localhost`, `127.0.0.1`, `::1`, `host.docker.internal`); returns `None` for unknown remote `openai_compatible` endpoints so paid APIs are never falsely reported as `$0.00`.
+- **Config-Aware LRU TTL Cache (`TTLResponseCache`):** SHA-256 keyed over `(normalized redacted question, clamped top_k, embedder, llm, retrieval_mode, reranker_model, corpus_version)`. Lookup runs strictly **after** `input_guardrail` (blocked attacks still return `400`; raw PII is redacted before keying) and **before** embedding/retrieval/LLM. Re-ingestion (`POST /ingest`) bumps `corpus_version` and clears the cache; security refusals (all-quarantined or prompt-leak replacements) are never cached; cache hits return fresh `input_redactions` rather than leaking a prior caller's redactions.
+- **In-Process Telemetry (`GET /metrics`):** Reports `total_queries`, `cache_hits`, `cache_misses`, `cache_hit_rate`, `cache_entries`, `corpus_version`, `guardrail_blocks`, `guardrail_quarantined_chunks`, `guardrail_redaction_events`, `guardrail_output_replacements`, `rate_limit_blocks`, `total_prompt_tokens`, `total_completion_tokens`, and `total_estimated_cost_usd`.
+
+---
+
 ## Real Arize Phoenix Trace Insights
 
 Live `POST /query` traces in Arize Phoenix (`http://localhost:6006`) nest FastAPI, custom RAG spans (`rag.query`, `rag.retrieve`, `rag.local_embed`, `rag.bm25_search`, `rag.rrf_fusion`, `rag.rerank`), and LLM spans (`GenerateContent` or `rag.openai_compat_llm`) into a single waterfall.
@@ -159,9 +195,10 @@ EVAL_JUDGE_MODEL=gemini-3.6-flash
 # OPENAI_MODEL=qwen3.5:4b
 ```
 
-### 2. Run Offline Tests
+### 2. Run Offline Tests & Red-Team Security Scorecard
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m src.guardrails
 ```
 
 ### 3. Ingest Documents (`data/raw/` → ChromaDB + BM25S)
@@ -178,8 +215,9 @@ EVAL_JUDGE_MODEL=gemini-3.6-flash
 ### 5. Start the FastAPI RAG Server (Terminal 2)
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn src.api:app --reload
-# Query endpoint: POST http://127.0.0.1:8000/query
-# Swagger UI:     http://127.0.0.1:8000/docs
+# Query endpoint:   POST http://127.0.0.1:8000/query
+# FinOps metrics:   GET  http://127.0.0.1:8000/metrics
+# Swagger UI:       http://127.0.0.1:8000/docs
 ```
 
 ### 6. Run & Compare DeepEval Benchmarks

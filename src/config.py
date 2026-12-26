@@ -81,6 +81,18 @@ class Settings(BaseSettings):
     redact_pii_in_output: bool = Field(default=True, alias="REDACT_PII_IN_OUTPUT")
     block_indirect_injection: bool = Field(default=True, alias="BLOCK_INDIRECT_INJECTION")
     strip_markdown_images: bool = Field(default=True, alias="STRIP_MARKDOWN_IMAGES")
+    enable_rate_limit: bool = Field(default=True, alias="ENABLE_RATE_LIMIT")
+    rate_limit_requests: int = Field(default=30, ge=1, alias="RATE_LIMIT_REQUESTS")
+    rate_limit_window_seconds: int = Field(
+        default=60,
+        ge=1,
+        alias="RATE_LIMIT_WINDOW_SECONDS",
+    )
+    trust_proxy_headers: bool = Field(default=False, alias="TRUST_PROXY_HEADERS")
+    enable_response_cache: bool = Field(default=True, alias="ENABLE_RESPONSE_CACHE")
+    cache_ttl_seconds: int = Field(default=300, ge=1, alias="CACHE_TTL_SECONDS")
+    cache_max_entries: int = Field(default=256, ge=1, alias="CACHE_MAX_ENTRIES")
+    enable_cost_tracking: bool = Field(default=True, alias="ENABLE_COST_TRACKING")
     enable_tracing: bool = Field(default=True, alias="ENABLE_TRACING")
     phoenix_project_name: str = Field(default="ai-prod-rag", alias="PHOENIX_PROJECT_NAME")
     phoenix_collector_endpoint: str = Field(

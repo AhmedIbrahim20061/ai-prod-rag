@@ -25,6 +25,24 @@ class RetrievedChunk(BaseModel):
     score: float | None = None
 
 
+class LLMResponse(BaseModel):
+    """Generated text paired with optional token usage metadata from the provider."""
+
+    text: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class RateLimitDecision(BaseModel):
+    """Outcome of checking a client request against a rate limiter window."""
+
+    allowed: bool
+    remaining: int
+    retry_after_seconds: float
+    limit: int
+
+
 class RAGResult(BaseModel):
     """Output of a single RAG query execution."""
 
@@ -36,6 +54,10 @@ class RAGResult(BaseModel):
     generation_latency_ms: float | None = None
     guardrail_redactions: list[str] = Field(default_factory=list)
     quarantined_chunk_ids: list[str] = Field(default_factory=list)
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    estimated_cost_usd: float | None = None
+    cache_hit: bool = False
 
 
 class InputGuardrailResult(BaseModel):
@@ -183,4 +205,52 @@ class OutputGuardrail(Protocol):
 
     def check(self, text: str) -> OutputGuardrailResult:
         """Redact PII/secrets, block prompt leakage, and neutralize exfiltration links."""
+        ...
+
+
+@runtime_checkable
+class RateLimiter(Protocol):
+    """Enforces per-client request quotas over a time window."""
+
+    def check(self, client_key: str) -> RateLimitDecision:
+        """Record an attempt for `client_key` if allowed and return quota decision."""
+        ...
+
+    def reset(self) -> None:
+        """Clear all tracked client request windows."""
+        ...
+
+
+@runtime_checkable
+class ResponseCache(Protocol):
+    """Stores and retrieves config-aware cached RAG responses."""
+
+    def make_key(
+        self,
+        *,
+        question: str,
+        top_k: int,
+        embedder_id: str,
+        llm_id: str,
+        retrieval_mode: str,
+        reranker_model: str,
+        corpus_version: int,
+    ) -> str:
+        """Compute a deterministic cache key scoped to query and active pipeline config."""
+        ...
+
+    def get(self, key: str) -> RAGResult | None:
+        """Return a fresh copy of the cached result if present and unexpired."""
+        ...
+
+    def set(self, key: str, value: RAGResult) -> None:
+        """Insert or update a cached result for `key`."""
+        ...
+
+    def clear(self) -> None:
+        """Evict all cached entries."""
+        ...
+
+    def size(self) -> int:
+        """Return the number of live cached entries."""
         ...

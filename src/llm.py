@@ -9,7 +9,7 @@ from google import genai
 from google.genai import types
 
 from src.config import Settings
-from src.interfaces import LLMClient, RetrievedChunk
+from src.interfaces import LLMClient, LLMResponse, RetrievedChunk
 from src.observability import get_tracer
 
 SYSTEM_PROMPT = (
@@ -52,8 +52,12 @@ class GeminiLLMClient:
         self._model = model
         self.model_name = model
 
-    def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
-        """Generate an answer grounded strictly in `context_chunks`."""
+    def generate_with_usage(
+        self,
+        question: str,
+        context_chunks: list[RetrievedChunk],
+    ) -> LLMResponse:
+        """Generate an answer grounded strictly in `context_chunks`, returning token usage."""
         context_block = format_context(context_chunks)
         prompt = f"Context:\n{context_block}\n\nQuestion:\n{question}"
         response = self._client.models.generate_content(
@@ -64,7 +68,28 @@ class GeminiLLMClient:
                 temperature=0.2,
             ),
         )
-        return (response.text or "").strip()
+        text = (response.text or "").strip()
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
+        total_tokens: int | None = None
+        if usage is not None:
+            raw_prompt = getattr(usage, "prompt_token_count", None)
+            raw_completion = getattr(usage, "candidates_token_count", None)
+            raw_total = getattr(usage, "total_token_count", None)
+            prompt_tokens = int(raw_prompt) if raw_prompt is not None else None
+            completion_tokens = int(raw_completion) if raw_completion is not None else None
+            total_tokens = int(raw_total) if raw_total is not None else None
+        return LLMResponse(
+            text=text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+
+    def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
+        """Generate an answer grounded strictly in `context_chunks`."""
+        return self.generate_with_usage(question, context_chunks).text
 
 
 class OpenAICompatibleLLMClient:
@@ -80,6 +105,7 @@ class OpenAICompatibleLLMClient:
         timeout_seconds: float = 120.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        self.base_url = base_url
         self._endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self._api_key = api_key
         self.model_name = model
@@ -95,8 +121,12 @@ class OpenAICompatibleLLMClient:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
-        """Generate an answer via POST `{base_url}/chat/completions` with safe OTel tracing."""
+    def generate_with_usage(
+        self,
+        question: str,
+        context_chunks: list[RetrievedChunk],
+    ) -> LLMResponse:
+        """Generate an answer via POST `{base_url}/chat/completions` with safe OTel tracing and usage."""
         context_block = format_context(context_chunks)
         prompt = f"Context:\n{context_block}\n\nQuestion:\n{question}"
         payload: dict[str, Any] = {
@@ -164,19 +194,31 @@ class OpenAICompatibleLLMClient:
             answer = content.strip()
             span.set_attribute("output.char_count", len(answer))
 
+            prompt_tokens: int | None = None
+            completion_tokens: int | None = None
+            total_tokens: int | None = None
             usage = data.get("usage")
             if isinstance(usage, dict):
                 if usage.get("prompt_tokens") is not None:
-                    span.set_attribute("llm.token_count.prompt", int(usage["prompt_tokens"]))
+                    prompt_tokens = int(usage["prompt_tokens"])
+                    span.set_attribute("llm.token_count.prompt", prompt_tokens)
                 if usage.get("completion_tokens") is not None:
-                    span.set_attribute(
-                        "llm.token_count.completion",
-                        int(usage["completion_tokens"]),
-                    )
+                    completion_tokens = int(usage["completion_tokens"])
+                    span.set_attribute("llm.token_count.completion", completion_tokens)
                 if usage.get("total_tokens") is not None:
-                    span.set_attribute("llm.token_count.total", int(usage["total_tokens"]))
+                    total_tokens = int(usage["total_tokens"])
+                    span.set_attribute("llm.token_count.total", total_tokens)
 
-            return answer
+            return LLMResponse(
+                text=answer,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+            )
+
+    def generate(self, question: str, context_chunks: list[RetrievedChunk]) -> str:
+        """Generate an answer via POST `{base_url}/chat/completions` with safe OTel tracing."""
+        return self.generate_with_usage(question, context_chunks).text
 
 
 def build_llm_client(settings: Settings) -> LLMClient:
