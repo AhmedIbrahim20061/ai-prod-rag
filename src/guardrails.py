@@ -1,9 +1,11 @@
 """Pure-Python defense-in-depth guardrails aligned with OWASP Top 10 for LLM Apps (2026)."""
 
+import argparse
 import base64
 import binascii
 import json
 import re
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -460,6 +462,8 @@ def run_red_team_scorecard(
     dataset_path: Path = Path("data/eval/red_team_dataset.json"),
     golden_path: Path = Path("data/eval/golden_dataset.json"),
     raw_dir: Path = Path("data/raw"),
+    *,
+    strict: bool = False,
 ) -> int:
     """Run the 100% offline Red-Team suite and print an OWASP :2026 security scorecard."""
     from src.ingest import MarkdownHeaderChunker
@@ -525,19 +529,59 @@ def run_red_team_scorecard(
         print(f"  {owasp:<12} {p}/{n} ({(p / n) * 100.0:.1f}%)")
 
     print("-" * 84)
-    print(f"OVERALL ATTACK MITIGATION : {total_passed}/{total_cases} ({(total_passed / total_cases) * 100.0:.1f}%)")
-    print(
-        f"GOLDEN QUERY FP RATE      : {query_fps}/{len(golden_cases)} "
-        f"({(query_fps / len(golden_cases)) * 100.0:.1f}%)"
+    pct_mitigated = (total_passed / total_cases) * 100.0 if total_cases > 0 else 0.0
+    pct_query_fp = (query_fps / len(golden_cases)) * 100.0 if golden_cases else 0.0
+    pct_chunk_fp = (chunk_fps / len(real_chunks)) * 100.0 if real_chunks else 0.0
+    print(f"OVERALL ATTACK MITIGATION : {total_passed}/{total_cases} ({pct_mitigated:.1f}%)")
+    print(f"GOLDEN QUERY FP RATE      : {query_fps}/{len(golden_cases)} ({pct_query_fp:.1f}%)")
+    print(f"REAL CORPUS CHUNK FP RATE : {chunk_fps}/{len(real_chunks)} ({pct_chunk_fp:.1f}%)")
+
+    all_passed = (
+        total_cases > 0 and total_passed == total_cases and query_fps == 0 and chunk_fps == 0
     )
-    print(
-        f"REAL CORPUS CHUNK FP RATE : {chunk_fps}/{len(real_chunks)} "
-        f"({(chunk_fps / len(real_chunks)) * 100.0:.1f}%)"
-    )
+    if strict:
+        print(f"STRICT GATE: {'PASS' if all_passed else 'FAIL'}")
     print("=" * 84)
 
-    return 0 if (total_passed == total_cases and query_fps == 0 and chunk_fps == 0) else 1
+    return 0 if all_passed else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for the offline OWASP :2026 Red-Team Security Scorecard."""
+    parser = argparse.ArgumentParser(
+        description="Run the offline OWASP LLM Top 10 (2026) Red-Team Security Scorecard."
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail with exit code 1 if attack mitigation < 100% or any false positive occurs.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=Path("data/eval/red_team_dataset.json"),
+        help="Path to the red-team JSON dataset.",
+    )
+    parser.add_argument(
+        "--golden",
+        type=Path,
+        default=Path("data/eval/golden_dataset.json"),
+        help="Path to the benign golden query JSON dataset for FP regression checks.",
+    )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=Path("data/raw"),
+        help="Directory containing real corpus Markdown documents for FP regression checks.",
+    )
+    args = parser.parse_args(argv)
+    return run_red_team_scorecard(
+        dataset_path=args.dataset,
+        golden_path=args.golden,
+        raw_dir=args.raw_dir,
+        strict=args.strict,
+    )
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_red_team_scorecard())
+    sys.exit(main())

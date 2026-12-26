@@ -1,0 +1,42 @@
+services:
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    ports:
+      - "6006:6006"
+      - "4317:4317"
+    environment:
+      # Local dev only: Phoenix 21+ enables auth by default.
+      # In shared/prod environments, set PHOENIX_ENABLE_AUTH=true and configure PHOENIX_API_KEY.
+      PHOENIX_ENABLE_AUTH: "false"
+      PHOENIX_WORKING_DIR: "/phoenix"
+    volumes:
+      - phoenix_data:/phoenix
+
+  rag-api:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "8000:8000"
+    depends_on:
+      - phoenix
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENABLE_TRACING: "true"
+      PHOENIX_COLLECTOR_ENDPOINT: "http://phoenix:6006/v1/traces"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - chroma_data:/app/data/chroma_db
+      - bm25_data:/app/data/bm25_index
+      - fastembed_cache:/app/data/fastembed_cache
+      - flashrank_cache:/app/data/flashrank_cache
+
+volumes:
+  phoenix_data:
+  chroma_data:
+  bm25_data:
+  fastembed_cache:
+  flashrank_cache:

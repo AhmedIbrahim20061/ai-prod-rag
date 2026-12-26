@@ -1,14 +1,14 @@
 # Production AI Engineering Lab — RAG API
 
-A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python across 5 engineering stages. **Stage 1 (Baseline RAG + Observability + DeepEval + Retrieval Upgrade `v2.1`)**, **Stage 2 (Local ONNX Embeddings + Reranker Ablation + Vendor-Neutral OpenAI-Compatible LLM Adapter `v3.1`)**, and **Stage 3 (OWASP LLM Top 10 `:2026` Guardrails, Red-Team Suite, Rate Limiting, FinOps Cost Accounting, and TTL Caching `v4.1`)** are complete, traced with **Arize Phoenix (OpenTelemetry)**, and evaluated with real runs.
+A modular, benchmarked Retrieval-Augmented Generation (RAG) system built in Python from baseline prototype to containerized, CI-gated service. **Stage 1 (Baseline RAG + Observability + DeepEval + Retrieval Upgrade `v2.1`)**, **Stage 2 (Local ONNX Embeddings + Reranker Ablation + Vendor-Neutral OpenAI-Compatible LLM Adapter `v3.1`)**, **Stage 3 (OWASP LLM Top 10 `:2026` Guardrails, Red-Team Suite, Rate Limiting, FinOps Cost Accounting & TTL Caching `v4.1`)**, and **Stage 4 (Multi-Stage Non-Root Docker, Compose + Arize Phoenix Stack & GitHub Actions CI + Strict Security Gate `v5.0`)** are complete and verified.
 
 ## Roadmap
 
 - [x] **Stage 1:** Modular RAG API (`v1` → `v2` → `v2.1`), OpenTelemetry tracing (Arize Phoenix), Golden Dataset + DeepEval benchmarks
 - [x] **Stage 2:** Local ONNX embeddings (`FastEmbed` `BAAI/bge-small-en-v1.5`), FlashRank speed-vs-accuracy ablation (`MiniLM-L-12-v2` vs `TinyBERT-L-2-v2`), vendor-neutral `OpenAICompatibleLLMClient` (ready for vLLM / Ollama / `llama-server`)
 - [x] **Stage 3:** AI Security & Red Teaming (`v4.0` OWASP `:2026` guardrails + 20-case offline suite) & Production Hardening / FinOps (`v4.1` sliding-window rate limiter, token/cost tracking, config-aware TTL cache, `GET /metrics`)
-- [ ] **Stage 4:** High-Performance Rust/Go Backend Acceleration (e.g., swapping Python chunker/retrieval hot paths)
-- [ ] **Stage 5:** MLOps & GPU FinOps Deployment
+- [x] **Stage 4:** Production Containerization & CI (`v5.0` multi-stage non-root `Dockerfile`, `docker-compose.yml` + Arize Phoenix, `.env.example`, GitHub Actions CI + `--strict` OWASP `:2026` security gate)
+- [ ] **Optional Next:** Rust/Go backend hot-path acceleration & cloud GPU FinOps deployment
 
 ---
 
@@ -149,6 +149,26 @@ Pure-Python, zero new dependencies, verified 100% offline in [`tests/test_finops
 
 ---
 
+## Module 4 (`v5.0`): Containerization, Compose Stack & CI Security Gate
+
+### 1. Multi-Stage Non-Root Docker Image ([`Dockerfile`](Dockerfile) & [`.dockerignore`](.dockerignore))
+- **`builder` (`python:3.12-slim`)**: Creates `/opt/venv` and installs [`requirements.txt`](requirements.txt) with `--no-cache-dir` (CPU-only, zero PyTorch bloat, preserving `tokenizers<1.0` for FlashRank).
+- **`runtime` (`python:3.12-slim`)**: Copies only `/opt/venv`, `src/`, `data/raw/`, and `data/eval/`; creates non-root `appuser` with a writable home directory (`useradd --create-home --shell /bin/false appuser`); sets `PATH="/opt/venv/bin:$PATH"`, `PYTHONDONTWRITEBYTECODE=1`, and `PYTHONUNBUFFERED=1`; `chown`s `/app` and pre-created volume mount paths (`data/chroma_db`, `data/bm25_index`, `data/fastembed_cache`, `data/flashrank_cache`).
+- **Stdlib `HEALTHCHECK`**: Calls `GET http://127.0.0.1:8000/health` via `urllib.request` (no `curl` binary in the runtime image).
+
+### 2. Docker Compose + Arize Phoenix Stack ([`docker-compose.yml`](docker-compose.yml))
+- **`phoenix` (`arizephoenix/phoenix:latest`)**: Exposes `6006` (UI + OTLP HTTP) and `4317` (OTLP gRPC) with persistent `phoenix_data` volume. Uses `PHOENIX_ENABLE_AUTH=false` for local dev convenience (Phoenix 21+ enables auth by default; enable auth and set `PHOENIX_API_KEY` in shared/prod).
+- **`rag-api`**: Runs the `runtime` target on port `8000`, `depends_on: [phoenix]`, reads optional `.env` (`required: false`), sets `ENABLE_TRACING="true"` and `PHOENIX_COLLECTOR_ENDPOINT="http://phoenix:6006/v1/traces"`, mounts persistent named volumes (`chroma_data`, `bm25_data`, `fastembed_cache`, `flashrank_cache`), and maps `extra_hosts: ["host.docker.internal:host-gateway"]` so local Ollama/vLLM backends are reachable at `http://host.docker.internal:11434/v1`.
+
+### 3. GitHub Actions CI & OWASP 2026 Security Gate ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))
+- Least-privilege `permissions: contents: read`, using `actions/checkout@v7` and `actions/setup-python@v7` (Python `3.12`, `cache: "pip"`).
+- **`test-and-security-gate`**: Runs `pytest -v` (100% offline — no `GEMINI_API_KEY` secret required) and `python -m src.guardrails --strict` (exits `1` if attack mitigation `< 100%` or any golden/corpus false positive occurs).
+- **`docker-build-check`**: Validates `docker compose config -q` and builds `docker build --target runtime -t ai-prod-rag:ci .`.
+
+> **Local verification note:** Verified offline via `pytest -v` (**72 passed**) and `python -m src.guardrails --strict` (**`20/20`, `0/10` golden FP, `0/67` chunk FP, `STRICT GATE: PASS`**). Docker CLI is not installed in this local Windows environment, so `docker compose config` and `docker build` run live in GitHub Actions (`docker-build-check`).
+
+---
+
 ## Real Arize Phoenix Trace Insights
 
 Live `POST /query` traces in Arize Phoenix (`http://localhost:6006`) nest FastAPI, custom RAG spans (`rag.query`, `rag.retrieve`, `rag.local_embed`, `rag.bm25_search`, `rag.rrf_fusion`, `rag.rerank`), and LLM spans (`GenerateContent` or `rag.openai_compat_llm`) into a single waterfall.
@@ -195,10 +215,10 @@ EVAL_JUDGE_MODEL=gemini-3.6-flash
 # OPENAI_MODEL=qwen3.5:4b
 ```
 
-### 2. Run Offline Tests & Red-Team Security Scorecard
+### 2. Run Offline Tests & Strict OWASP 2026 Security Gate
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
-.\.venv\Scripts\python.exe -m src.guardrails
+.\.venv\Scripts\python.exe -m src.guardrails --strict
 ```
 
 ### 3. Ingest Documents (`data/raw/` → ChromaDB + BM25S)
@@ -228,4 +248,60 @@ EVAL_JUDGE_MODEL=gemini-3.6-flash
 # Compare any two saved benchmark runs:
 .\.venv\Scripts\python.exe -m src.evals --compare benchmarks/v2_1_merged_markdown_eval.json benchmarks/v3_0_local_embed_eval.json
 .\.venv\Scripts\python.exe -m src.evals --compare benchmarks/v3_0_local_embed_eval.json benchmarks/v3_1_tinybert_rerank_eval.json
+```
+
+### 7. Run Full Stack with Docker Compose + Arize Phoenix
+```powershell
+Copy-Item .env.example .env
+# Edit .env locally to add your GEMINI_API_KEY (or configure OPENAI_BASE_URL for local Ollama/vLLM)
+docker compose up --build
+
+# Ingest documents into the persistent Docker volumes:
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/ingest
+
+# Query the API and inspect FinOps metrics:
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/query -ContentType "application/json" -Body '{"question":"How does FastAPI Depends work?"}'
+Invoke-RestMethod -Uri http://localhost:8000/metrics
+
+# Open Arize Phoenix traces UI: http://localhost:6006
+# Open FastAPI Swagger UI:     http://localhost:8000/docs
+```
+
+---
+
+## Project Structure
+
+```text
+ai-prod-rag/
+├── .github/workflows/ci.yml      # Offline pytest + --strict OWASP gate + Docker build check
+├── benchmarks/                   # Real saved DeepEval JSON benchmarks (v1 -> v3.0)
+├── data/
+│   ├── raw/                      # Real open-source Markdown docs (FastAPI + OWASP LLM01)
+│   └── eval/                     # golden_dataset.json (10 cases) & red_team_dataset.json (20 cases)
+├── src/
+│   ├── api.py                    # FastAPI routes (/health, /metrics, /ingest, /query) & rate limiting
+│   ├── config.py                 # Pydantic Settings loaded from .env
+│   ├── embedder.py               # Local ONNX FastEmbedder + factory
+│   ├── evals.py                  # DeepEval runner + --compare Markdown diff CLI
+│   ├── finops.py                 # SlidingWindowRateLimiter, CostEstimator, TTLResponseCache, MetricsRegistry
+│   ├── guardrails.py             # OWASP :2026 input/context/output guardrails + --strict scorecard CLI
+│   ├── ingest.py                 # FixedSizeChunker, MarkdownHeaderChunker (sibling coalescing), ingest pipeline
+│   ├── interfaces.py             # @runtime_checkable Protocols & shared Pydantic schemas
+│   ├── llm.py                    # GeminiLLMClient & OpenAICompatibleLLMClient (with usage + isolation)
+│   ├── observability.py          # Arize Phoenix + OpenTelemetry + OpenInference setup
+│   ├── rag.py                    # RAGPipeline orchestrating guardrails, cache, hybrid+RRF, rerank, LLM
+│   ├── reranker.py               # Local CPU FlashRank ONNX reranker
+│   └── store.py                  # ChromaVectorStore (dim+model guard), BM25Index, RRF fusion
+├── tests/
+│   ├── test_smoke.py             # Chunking, RRF, embedder, LLM adapter, evals, API smoke tests
+│   ├── test_security.py          # 20-case OWASP :2026 red-team + 0% FP regression tests
+│   ├── test_finops.py            # Rate limit, proxy-trust, cost, TTL cache, metrics tests
+│   └── test_packaging.py         # Dockerfile, Compose, .env.example, CI & --strict gate tests
+├── .dockerignore
+├── .env.example
+├── docker-compose.yml
+├── Dockerfile
+├── pytest.ini
+├── requirements.txt
+└── README.md
 ```
